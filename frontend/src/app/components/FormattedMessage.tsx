@@ -72,7 +72,7 @@ function parseBlocks(raw: string): Block[] {
     const line = lines[i];
 
     // ── Fenced code block ────────────────────────────────────────────────────
-    const fenceMatch = line.match(/^```(\w*)$/);
+    const fenceMatch = line.match(/^```([^\s`]*)\s*$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || 'text';
       const codeLines: string[] = [];
@@ -157,10 +157,11 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
   const [copied, setCopied] = React.useState(false);
 
   const handleCopy = () => {
+    if (!navigator.clipboard) return;
     navigator.clipboard.writeText(content).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
+    }).catch(() => {});
   };
 
   return (

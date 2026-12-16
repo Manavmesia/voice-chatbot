@@ -1,20 +1,33 @@
-import { useRef, useCallback, useState } from 'react';
+import { useRef, useCallback, useState, useEffect } from 'react';
+
+type WindowWithWebkitAudio = Window & {
+  webkitAudioContext?: typeof AudioContext;
+};
 
 /**
  * Manages gapless, sequential MP3 playback via the Web Audio API.
  * AudioContext is created without a fixed sampleRate so the browser resamples
  * Edge TTS output (24 kHz) to its native rate automatically.
  */
-export function useAudioPlayer() {
+export function useAudioPlayer(onPlaybackComplete?: () => void) {
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const nextStartTimeRef = useRef<number>(0);
+  const playbackEpochRef = useRef<number>(0);
+  const onPlaybackCompleteRef = useRef(onPlaybackComplete);
+  useEffect(() => {
+    onPlaybackCompleteRef.current = onPlaybackComplete;
+  }, [onPlaybackComplete]);
   const [isPlaying, setIsPlaying] = useState(false);
 
   const initContext = useCallback(() => {
-    if (!audioContextRef.current) {
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
+      const AudioContextClass =
+        window.AudioContext || (window as WindowWithWebkitAudio).webkitAudioContext;
+      if (!AudioContextClass) {
+        throw new Error('Web Audio API is not supported in this browser.');
+      }
       const ctx = new AudioContextClass();
       audioContextRef.current = ctx;
       const analyser = ctx.createAnalyser();
@@ -29,9 +42,11 @@ export function useAudioPlayer() {
   }, []);
 
   const playChunk = useCallback(async (base64Data: string) => {
+    if (!base64Data) return;
     initContext();
     const ctx = audioContextRef.current!;
     const analyser = analyserRef.current!;
+    const epoch = playbackEpochRef.current;
 
     try {
       const binary = window.atob(base64Data);
@@ -40,9 +55,14 @@ export function useAudioPlayer() {
 
       let audioBuffer: AudioBuffer;
       try {
-        audioBuffer = await ctx.decodeAudioData(bytes.buffer);
+        audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
       } catch (err) {
         console.error(`[AudioPlayer] decodeAudioData failed (${bytes.length} bytes):`, err);
+        return;
+      }
+
+      // Discard chunk if stopPlayback() was called while decodeAudioData was awaiting.
+      if (epoch !== playbackEpochRef.current || ctx.state === 'closed') {
         return;
       }
 
@@ -63,6 +83,7 @@ export function useAudioPlayer() {
         activeSourcesRef.current = activeSourcesRef.current.filter(s => s !== source);
         if (activeSourcesRef.current.length === 0) {
           setIsPlaying(false);
+          onPlaybackCompleteRef.current?.();
           console.log('[AudioPlayer] Playback complete.');
         }
       };
@@ -72,6 +93,7 @@ export function useAudioPlayer() {
   }, [initContext]);
 
   const stopPlayback = useCallback(() => {
+    playbackEpochRef.current += 1;
     const count = activeSourcesRef.current.length;
     activeSourcesRef.current.forEach(source => {
       try { source.onended = null; source.stop(); } catch { /* already stopped */ }

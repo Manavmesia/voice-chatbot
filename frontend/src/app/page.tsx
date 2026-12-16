@@ -8,6 +8,43 @@ const API_BASE = '';  // Same-origin via Next.js proxy — see next.config.ts
 // WebSocket connects directly from the browser; configurable via NEXT_PUBLIC_WS_BASE.
 const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE ?? 'ws://localhost:8000';
 
+interface SpeechRecognitionResultItem {
+  transcript: string;
+}
+
+interface SpeechRecognitionResult {
+  isFinal: boolean;
+  0: SpeechRecognitionResultItem;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResult>;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onstart: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((err: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+type WindowWithSpeech = Window & {
+  SpeechRecognition?: SpeechRecognitionConstructor;
+  webkitSpeechRecognition?: SpeechRecognitionConstructor;
+};
+
 interface PDFFile {
   filename: string;
   size_bytes: number;
@@ -22,7 +59,6 @@ interface Message {
 }
 
 export default function Home() {
-  const [sessionId, setSessionId] = useState<string>('');
   const [pdfs, setPdfs] = useState<PDFFile[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [partialTranscript, setPartialTranscript] = useState<string>('');
@@ -38,35 +74,28 @@ export default function Home() {
   const [textInput, setTextInput] = useState<string>('');
   
   // Refs
+  const sessionIdRef = useRef<string>('');
   const wsRef = useRef<WebSocket | null>(null);
-  const recognitionRef = useRef<any>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationRef = useRef<number | null>(null);
   const generationIdRef = useRef<number>(0);
   const assistantStatusRef = useRef<string>('idle');
+  const isResponseStreamingRef = useRef<boolean>(false);
+  const connectionStatusRef = useRef<'disconnected' | 'connecting' | 'connected'>('disconnected');
   
-  // Keep assistantStatusRef updated to avoid callback recreation
+  // Keep refs updated to avoid callback recreation
   useEffect(() => {
     assistantStatusRef.current = assistantStatus;
   }, [assistantStatus]);
-  
-  // Playback Hook
-  const audioPlayer = useAudioPlayer();
-  
-  // Generate session ID on client mount
+
   useEffect(() => {
-    setSessionId(`session_${Math.random().toString(36).substring(2, 11)}`);
-    fetchPDFs();
-  }, []);
-  
-  // Auto-scroll chat transcripts
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, partialTranscript]);
-  
+    connectionStatusRef.current = connectionStatus;
+  }, [connectionStatus]);
+
   // Fetch PDFs from the backend
-  const fetchPDFs = async () => {
+  const fetchPDFs = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/pdfs/list`);
       if (res.ok) {
@@ -76,14 +105,51 @@ export default function Home() {
     } catch (err) {
       console.error('Error fetching PDFs:', err);
     }
-  };
+  }, []);
+  
+  // Playback Hook
+  const audioPlayer = useAudioPlayer(() => {
+    if (
+      connectionStatusRef.current === 'connected' &&
+      !isResponseStreamingRef.current &&
+      assistantStatusRef.current === 'speaking'
+    ) {
+      setAssistantStatus('idle');
+    }
+  });
+  
+  // Generate session ID on client mount and load PDFs
+  useEffect(() => {
+    sessionIdRef.current = `session_${Math.random().toString(36).substring(2, 11)}`;
+    let cancelled = false;
+    fetch(`${API_BASE}/api/pdfs/list`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data)) {
+          setPdfs(data);
+        }
+      })
+      .catch((err) => {
+        console.error('Error fetching PDFs:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  
+  // Auto-scroll chat transcripts
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, partialTranscript]);
   
   // Core upload logic
   const uploadFiles = async (files: FileList) => {
     if (files.length === 0) return;
     
     // Filter to only PDF files
-    const pdfFiles = Array.from(files).filter(file => file.type === "application/pdf" || file.name.endsWith(".pdf"));
+    const pdfFiles = Array.from(files).filter(
+      file => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+    );
     if (pdfFiles.length === 0) {
       alert("Please upload PDF documents only.");
       return;
@@ -102,7 +168,14 @@ export default function Home() {
       });
       
       if (res.ok) {
+        const data = await res.json();
         await fetchPDFs();
+        if (Array.isArray(data.failed) && data.failed.length > 0) {
+          const details = data.failed
+            .map((f: { filename?: string; error?: string }) => `${f.filename || 'file'}: ${f.error || 'Failed'}`)
+            .join('\n');
+          alert(`Some files failed to upload:\n${details}`);
+        }
       } else {
         const errData = await res.json();
         alert(`Upload failed: ${errData.detail || 'Unknown error'}`);
@@ -148,7 +221,7 @@ export default function Home() {
     if (!confirm(`Are you sure you want to delete ${filename}?`)) return;
     
     try {
-      const res = await fetch(`${API_BASE}/api/pdfs/delete/${filename}`, {
+      const res = await fetch(`${API_BASE}/api/pdfs/delete/${encodeURIComponent(filename)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -167,11 +240,19 @@ export default function Home() {
         method: 'POST',
       });
       if (res.ok) {
+        const data = await res.json();
         await fetchPDFs();
-        alert('All PDFs have been successfully re-indexed!');
+        if (Array.isArray(data.errors) && data.errors.length > 0) {
+          alert(`Re-indexed with errors:\n${data.errors.join('\n')}`);
+        } else {
+          alert('All PDFs have been successfully re-indexed!');
+        }
+      } else {
+        alert('Failed to re-index PDFs.');
       }
     } catch (err) {
       console.error('Error reindexing:', err);
+      alert('Network error occurred while re-indexing PDFs.');
     } finally {
       setIsReindexing(false);
     }
@@ -189,6 +270,7 @@ export default function Home() {
 
   // Cleanup Session State
   const cleanupSessionState = useCallback(() => {
+    isResponseStreamingRef.current = false;
     setConnectionStatus('disconnected');
     setAssistantStatus('idle');
     setPartialTranscript('');
@@ -205,11 +287,18 @@ export default function Home() {
     cleanupSessionState();
   }, [cleanupSessionState]);
 
+  useEffect(() => {
+    return () => {
+      disconnectSession();
+    };
+  }, [disconnectSession]);
+
   // Browser Speech Recognition controllers
   const startSpeechRecognition = useCallback(() => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const win = window as WindowWithSpeech;
+    const SpeechRecognition = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert("Web Speech Recognition API is not supported in this browser. Please use Chrome, Edge, or Safari.");
+      alert("Web Speech Recognition API is not supported in this browser. Voice input is disabled, but you can still type messages.");
       return;
     }
 
@@ -223,7 +312,7 @@ export default function Home() {
       setAssistantStatus('listening');
     };
 
-    rec.onresult = (event: any) => {
+    rec.onresult = (event: SpeechRecognitionEventLike) => {
       let interim = '';
       let final = '';
 
@@ -240,8 +329,9 @@ export default function Home() {
       // here — the increment happens exactly once when the new text-query is sent,
       // preventing a double-increment that would make the backend's response ID
       // mismatch the frontend's active ID.
-      if ((interim.trim() || final.trim()) && (audioPlayer.isPlaying || assistantStatusRef.current === 'speaking')) {
+      if ((interim.trim() || final.trim()) && (audioPlayer.isPlaying || assistantStatusRef.current === 'speaking' || isResponseStreamingRef.current)) {
         console.log('[Barge-in] Interrupting active TTS.');
+        isResponseStreamingRef.current = false;
         audioPlayer.stopPlayback();
         setAssistantStatus('listening');
 
@@ -275,6 +365,7 @@ export default function Home() {
 
         // Increment generation ID on new query
         generationIdRef.current += 1;
+        isResponseStreamingRef.current = true;
 
         // Send query to WebSocket with generationId
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -288,7 +379,7 @@ export default function Home() {
       }
     };
 
-    rec.onerror = (err: any) => {
+    rec.onerror = (err: SpeechRecognitionErrorEventLike) => {
       if (err.error === 'no-speech') return; // Ignore silent pauses
       
       console.error("Speech recognition error:", err.error, err);
@@ -328,28 +419,36 @@ export default function Home() {
     };
 
     recognitionRef.current = rec;
-    rec.start();
+    try {
+      rec.start();
+    } catch (e) {
+      console.error('Failed to start speech recognition:', e);
+      setIsRecording(false);
+    }
   }, [audioPlayer, disconnectSession]);
 
   // Toggle the voice assistant session connection
   const toggleVoiceSession = async () => {
     if (connectionStatus === 'connected') {
       disconnectSession();
-    } else {
+    } else if (connectionStatus === 'disconnected') {
       await connectSession();
     }
   };
   
   const connectSession = async () => {
-    if (!sessionId) return;
+    if (!sessionIdRef.current) {
+      sessionIdRef.current = `session_${Math.random().toString(36).substring(2, 11)}`;
+    }
     
     setConnectionStatus('connecting');
     setMessages([]);
     setPartialTranscript('');
     generationIdRef.current = 0;
+    isResponseStreamingRef.current = false;
     
     try {
-      const wsUrl = `${WS_BASE}/ws/chat/${sessionId}`;
+      const wsUrl = `${WS_BASE}/ws/chat/${sessionIdRef.current}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
       
@@ -370,7 +469,21 @@ export default function Home() {
       };
       
       ws.onmessage = (event) => {
-        const data = JSON.parse(event.data);
+        let data: {
+          type?: string;
+          generationId?: number;
+          status?: string;
+          language_name?: string;
+          text?: string;
+          audio?: string;
+          message?: string;
+        };
+        try {
+          data = JSON.parse(event.data);
+        } catch (err) {
+          console.error('Invalid WebSocket JSON:', err);
+          return;
+        }
         
         // If message has a generationId and it's not the active one, discard it
         if (data.generationId !== undefined && data.generationId !== generationIdRef.current) {
@@ -390,6 +503,7 @@ export default function Home() {
             
           case 'llm-chunk':
             // AI is generating text
+            if (!data.text) break;
             setAssistantStatus('speaking');
             setMessages((prev) => {
               const last = prev[prev.length - 1];
@@ -401,7 +515,7 @@ export default function Home() {
               } else {
                 return [
                   ...prev,
-                  { id: `ai_${Date.now()}`, role: 'assistant', content: data.text },
+                  { id: `ai_${Date.now()}`, role: 'assistant', content: data.text || '' },
                 ];
               }
             });
@@ -409,20 +523,32 @@ export default function Home() {
             
           case 'audio-chunk':
             // AI synthesized audio segment, decode and play
-            setAssistantStatus('speaking');
-            audioPlayer.playChunk(data.audio);
+            if (data.audio) {
+              setAssistantStatus('speaking');
+              void audioPlayer.playChunk(data.audio);
+            }
             break;
             
           case 'response-complete':
-            // Generation finished
+            // Generation finished; drop to idle once audio playback also completes
+            isResponseStreamingRef.current = false;
+            if (!audioPlayer.isPlaying) {
+              setAssistantStatus('idle');
+            }
             break;
             
           case 'memory-cleared':
+            isResponseStreamingRef.current = false;
             setMessages([]);
             setDetectedLanguage('');
+            setAssistantStatus('idle');
             break;
             
           case 'error':
+            isResponseStreamingRef.current = false;
+            if (!audioPlayer.isPlaying) {
+              setAssistantStatus('idle');
+            }
             alert(`Server Error: ${data.message}`);
             break;
             
@@ -443,7 +569,8 @@ export default function Home() {
     if (!textInput.trim() || connectionStatus !== 'connected') return;
 
     // Stop active audio locally if the AI is currently speaking.
-    if (audioPlayer.isPlaying || assistantStatusRef.current === 'speaking') {
+    if (audioPlayer.isPlaying || assistantStatusRef.current === 'speaking' || isResponseStreamingRef.current) {
+      isResponseStreamingRef.current = false;
       audioPlayer.stopPlayback();
       setAssistantStatus('idle');
       // Notify backend — the new text-query below will cancel + replace anyway,
@@ -461,6 +588,7 @@ export default function Home() {
 
     // Increment generation ID exactly once for this new query.
     generationIdRef.current += 1;
+    isResponseStreamingRef.current = true;
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({
@@ -713,13 +841,6 @@ export default function Home() {
       if (animationRef.current) cancelAnimationFrame(animationRef.current);
     };
   }, [assistantStatus, connectionStatus, audioPlayer, isRecording]);
-  
-  // Sync status if player finishes speaking
-  useEffect(() => {
-    if (connectionStatus === 'connected' && !audioPlayer.isPlaying && assistantStatus === 'speaking') {
-      setAssistantStatus('idle');
-    }
-  }, [audioPlayer.isPlaying, assistantStatus, connectionStatus]);
 
   return (
     <main className="max-w-7xl mx-auto p-4 md:p-8 flex flex-col gap-6 min-h-screen">
@@ -896,7 +1017,7 @@ export default function Home() {
             <div className="flex flex-col gap-4 flex-grow">
               {messages.length === 0 && !partialTranscript && (
                 <div className="flex-grow flex items-center justify-center text-slate-500 text-sm py-12">
-                  No conversation logs yet. Click 'Start Conversation' and speak into your mic.
+                  No conversation logs yet. Click &apos;Start Conversation&apos; and speak into your mic.
                 </div>
               )}
               

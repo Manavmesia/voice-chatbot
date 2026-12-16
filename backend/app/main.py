@@ -3,6 +3,7 @@ import base64
 import json
 import shutil
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, List
 
 from app import config
@@ -63,43 +64,82 @@ async def health():
 # PDF management endpoints
 # ---------------------------------------------------------------------------
 
+async def _read_limited(file: UploadFile, max_bytes: int) -> bytes | None:
+    """Read an UploadFile in chunks; return None if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024  # 1 MB
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/api/pdfs/upload")
 async def upload_pdfs(files: List[UploadFile] = File(...)):
     max_bytes = config.MAX_UPLOAD_MB * 1024 * 1024
     ingested, failed = [], []
 
     for file in files:
-        if not (file.filename or "").endswith(".pdf"):
-            failed.append({"filename": file.filename, "error": "Only PDF files are supported."})
+        raw_name = file.filename or ""
+        safe_name = Path(raw_name).name
+        if (
+            not raw_name
+            or raw_name != safe_name
+            or safe_name in {".", ".."}
+            or safe_name.startswith(".")
+            or "/" in raw_name
+            or "\\" in raw_name
+        ):
+            failed.append({"filename": raw_name or "(empty)", "error": "Invalid filename."})
             continue
 
-        # Enforce upload size limit before writing to disk.
-        content = await file.read()
-        if len(content) > max_bytes:
+        if not safe_name.lower().endswith(".pdf"):
+            failed.append({"filename": safe_name, "error": "Only PDF files are supported."})
+            continue
+
+        content = await _read_limited(file, max_bytes)
+        if content is None:
             failed.append({
-                "filename": file.filename,
+                "filename": safe_name,
                 "error": f"File exceeds the {config.MAX_UPLOAD_MB} MB upload limit.",
             })
             continue
+        if len(content) == 0:
+            failed.append({"filename": safe_name, "error": "Uploaded PDF file is empty."})
+            continue
 
-        file_path = config.DOCUMENTS_DIR / file.filename
+        file_path = config.DOCUMENTS_DIR / safe_name
+        backup = file_path.read_bytes() if file_path.exists() else None
         try:
             file_path.write_bytes(content)
-            res = rag_engine.ingest_pdf(str(file_path), file.filename)
+            res = rag_engine.ingest_pdf(str(file_path), safe_name)
             if res.get("status") == "success":
                 ingested.append({
-                    "filename": file.filename,
+                    "filename": safe_name,
                     "chunks": res.get("chunks_count"),
                     "pages": res.get("pages_count"),
                 })
             else:
-                file_path.unlink(missing_ok=True)
-                failed.append({"filename": file.filename, "error": res.get("message")})
+                if backup is not None:
+                    file_path.write_bytes(backup)
+                else:
+                    file_path.unlink(missing_ok=True)
+                failed.append({"filename": safe_name, "error": res.get("message")})
         except Exception as e:
-            file_path.unlink(missing_ok=True)
-            failed.append({"filename": file.filename, "error": str(e)})
+            if backup is not None:
+                file_path.write_bytes(backup)
+            else:
+                file_path.unlink(missing_ok=True)
+            failed.append({"filename": safe_name, "error": str(e)})
 
-    return {"status": "success" if ingested else "error", "ingested": ingested, "failed": failed}
+    status = "success" if ingested and not failed else ("partial_success" if ingested else "error")
+    return {"status": status, "ingested": ingested, "failed": failed}
 
 
 @app.get("/api/pdfs/list")
@@ -109,6 +149,8 @@ async def list_pdfs():
 
 @app.delete("/api/pdfs/delete/{filename}")
 async def delete_pdf(filename: str):
+    if not rag_engine._is_safe_filename(filename):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
     if not rag_engine.delete_pdf(filename):
         raise HTTPException(status_code=404, detail="File not found.")
     return {"status": "success", "message": f"Successfully deleted {filename}"}
@@ -282,6 +324,13 @@ async def run_response_pipeline(
                     print(f"[Pipeline:{gen_id}] Queued: '{sentence[:60]}'")
                     await queue.put(sentence)
 
+            elif event["type"] == "error":
+                err_msg = event.get("message", "Unknown pipeline error.")
+                await websocket.send_json({"type": "error", "message": err_msg, "generationId": gen_id})
+                if tts_task and not tts_task.done():
+                    tts_task.cancel()
+                return
+
         if active():
             for sentence in buf.flush():
                 print(f"[Pipeline:{gen_id}] Queued (flush): '{sentence[:60]}'")
@@ -340,10 +389,13 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
             message = await websocket.receive_text()
             try:
                 data = json.loads(message)
+                if not isinstance(data, dict):
+                    await websocket.send_json({"type": "error", "message": "Invalid WebSocket payload format."})
+                    continue
                 msg_type = data.get("type")
 
                 if msg_type == "text-query":
-                    text = data.get("text", "").strip()
+                    text = str(data.get("text", "")).strip()
                     gen_id = data.get("generationId")
                     if not text:
                         continue
@@ -367,12 +419,20 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                         await asyncio.gather(*tasks, return_exceptions=True)
 
                 elif msg_type == "clear-memory":
+                    old_llm, old_tts = state.cancel_active("clear memory")
+                    state.active_generation_id = None
+                    state.is_ai_speaking = False
+                    tasks = [t for t in (old_llm, old_tts) if t]
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
                     memory_manager.clear_session(session_id)
                     await websocket.send_json({
                         "type": "memory-cleared",
                         "message": "Conversation history reset.",
                     })
 
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "error", "message": "Malformed JSON message."})
             except Exception as e:
                 print(f"[WS:{session_id}] Message handling error: {e}")
 

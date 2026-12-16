@@ -47,27 +47,46 @@ class RAGEngine:
     # PDF management
     # ------------------------------------------------------------------
 
+    def _is_safe_filename(self, filename: str) -> bool:
+        if not filename or filename in {".", ".."}:
+            return False
+        if "/" in filename or "\\" in filename or Path(filename).name != filename:
+            return False
+        docs_root = config.DOCUMENTS_DIR.resolve()
+        target = (docs_root / filename).resolve()
+        return target.parent == docs_root
+
+    def _delete_vectors(self, filename: str) -> bool:
+        res = self.db._collection.get(where={"source": filename})
+        if res and res.get("ids"):
+            self.db._collection.delete(ids=res["ids"])
+            return True
+        return False
+
     def ingest_pdf(self, file_path: str, filename: str) -> Dict[str, Any]:
         """Extract text from a PDF, chunk it, and store in ChromaDB."""
         try:
-            doc = fitz.open(file_path)
-            documents = []
-            for page_idx in range(len(doc)):
-                text = doc[page_idx].get_text()
-                if not text.strip():
-                    continue
-                for chunk_idx, chunk in enumerate(self.text_splitter.split_text(text)):
-                    documents.append((chunk, {"source": filename, "page": page_idx + 1, "chunk": chunk_idx}))
+            with fitz.open(file_path) as doc:
+                pages_count = len(doc)
+                documents = []
+                for page_idx in range(pages_count):
+                    text = doc[page_idx].get_text()
+                    if not text.strip():
+                        continue
+                    for chunk_idx, chunk in enumerate(self.text_splitter.split_text(text)):
+                        documents.append((chunk, {"source": filename, "page": page_idx + 1, "chunk": chunk_idx}))
 
             if not documents:
                 return {"status": "error", "message": "No text extracted from PDF."}
 
+            # Remove any stale vectors for this filename before re-inserting.
+            self._delete_vectors(filename)
             self.db.add_texts(
                 texts=[d[0] for d in documents],
                 metadatas=[d[1] for d in documents],
                 ids=[f"{filename}_p{m['page']}_c{m['chunk']}" for _, m in documents],
             )
-            return {"status": "success", "chunks_count": len(documents), "pages_count": len(doc)}
+            return {"status": "success", "chunks_count": len(documents), "pages_count": pages_count}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
@@ -76,10 +95,12 @@ class RAGEngine:
         pdfs = []
         if not os.path.exists(config.DOCUMENTS_DIR):
             return pdfs
-        for filename in os.listdir(config.DOCUMENTS_DIR):
-            if not filename.endswith(".pdf"):
+        for filename in sorted(os.listdir(config.DOCUMENTS_DIR)):
+            if not filename.lower().endswith(".pdf"):
                 continue
             path = os.path.join(config.DOCUMENTS_DIR, filename)
+            if not os.path.isfile(path):
+                continue
             chunks_count = 0
             try:
                 res = self.db._collection.get(where={"source": filename})
@@ -96,6 +117,8 @@ class RAGEngine:
 
     def delete_pdf(self, filename: str) -> bool:
         """Delete a PDF from disk and remove its vectors from ChromaDB."""
+        if not self._is_safe_filename(filename):
+            return False
         file_path = Path(config.DOCUMENTS_DIR) / filename
         deleted = False
         if file_path.exists():
@@ -105,9 +128,7 @@ class RAGEngine:
             except Exception as e:
                 print(f"[RAG] File remove error {filename}: {e}")
         try:
-            res = self.db._collection.get(where={"source": filename})
-            if res and res.get("ids"):
-                self.db._collection.delete(ids=res["ids"])
+            if self._delete_vectors(filename):
                 return True
         except Exception as e:
             print(f"[RAG] Vector delete error {filename}: {e}")
@@ -126,10 +147,13 @@ class RAGEngine:
             print(f"[RAG] Reset error: {e}")
 
         ingested, errors = [], []
-        for filename in os.listdir(config.DOCUMENTS_DIR):
-            if not filename.endswith(".pdf"):
+        for filename in sorted(os.listdir(config.DOCUMENTS_DIR)):
+            if not filename.lower().endswith(".pdf"):
                 continue
-            res = self.ingest_pdf(os.path.join(config.DOCUMENTS_DIR, filename), filename)
+            full_path = os.path.join(config.DOCUMENTS_DIR, filename)
+            if not os.path.isfile(full_path):
+                continue
+            res = self.ingest_pdf(full_path, filename)
             if res.get("status") == "success":
                 ingested.append(filename)
             else:
@@ -207,7 +231,7 @@ class RAGEngine:
             response = await self.rewrite_llm.ainvoke([SystemMessage(content=prompt)])
             rewritten = response.content.strip()
             print(f"[QueryRewrite] '{question[:60]}' -> '{rewritten[:80]}'")
-            return rewritten
+            return rewritten or question
         except Exception as e:
             print(f"[QueryRewrite] Error: {e} — using original question.")
             return question
@@ -223,6 +247,7 @@ class RAGEngine:
         Full RAG pipeline. Yields:
           {"type": "language", "language_name": str, "language_code": str}
           {"type": "text", "content": str}
+          {"type": "error", "message": str}
 
         Language is detected from the current query only (history excluded from
         detection to prevent language bleed). The system prompt anchors the
@@ -230,6 +255,11 @@ class RAGEngine:
         history are forwarded to the LLM to prevent wrong-language assistant
         turns from biasing the output.
         """
+        config_errors = config.validate_config()
+        if config_errors:
+            yield {"type": "error", "message": " ".join(config_errors)}
+            return
+
         lang_name, lang_code = await self.detect_language(question)
         yield {"type": "language", "language_name": lang_name, "language_code": lang_code}
 
@@ -241,9 +271,13 @@ class RAGEngine:
         except Exception as e:
             print(f"[RAG] Similarity search error: {e}")
 
-        context_str = "".join(
-            f"--- Source: {d.metadata.get('source', 'Unknown')}, Page {d.metadata.get('page', '?')} ---\n{d.page_content}\n\n"
-            for d in docs
+        context_str = (
+            "".join(
+                f"--- Source: {d.metadata.get('source', 'Unknown')}, Page {d.metadata.get('page', '?')} ---\n{d.page_content}\n\n"
+                for d in docs
+            )
+            if docs
+            else "(No document context available — no PDFs are currently indexed or no relevant passages matched.)\n"
         )
 
         lang_rule = (
@@ -280,4 +314,4 @@ class RAGEngine:
                     yield {"type": "text", "content": chunk.content}
         except Exception as e:
             print(f"[RAG] LLM streaming error: {e}")
-            yield {"type": "text", "content": f"\nError generating response: {str(e)}"}
+            yield {"type": "error", "message": f"Error generating response: {str(e)}"}
