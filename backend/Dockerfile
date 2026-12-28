@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # CPU-only PyTorch: the default Linux build drags in gigabytes of GPU libraries.
 COPY requirements.txt constraints.txt ./
-RUN pip install --upgrade pip \
+RUN pip install --upgrade pip setuptools \
     && pip install torch --index-url https://download.pytorch.org/whl/cpu \
     && pip install -r requirements.txt -c constraints.txt
 
