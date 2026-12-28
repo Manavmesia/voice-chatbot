@@ -1,17 +1,25 @@
 import asyncio
 import base64
 import json
-import shutil
+import logging
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, List
+from urllib.parse import urlsplit
 
 from app import config
 from app.memory import MemoryManager
-from app.rag import RAGEngine
+from app.rag import RAGEngine, error_message
 from app.speech import EdgeTTS, SentenceBuffer
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("app")
 
 # ---------------------------------------------------------------------------
 # Application lifespan (replaces deprecated @app.on_event)
@@ -20,17 +28,11 @@ from fastapi.middleware.cors import CORSMiddleware
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Validate configuration on startup; clean up on shutdown."""
-    print("Starting Speech-to-Speech AI Chatbot backend...")
-    errors = config.validate_config()
-    if errors:
-        print("\n" + "=" * 55 + "\nWARNING: CONFIGURATION ERRORS — RAG features may fail.")
-        for e in errors:
-            print(f"  - {e}")
-        print("=" * 55 + "\n")
-    else:
-        print("Configuration validated.")
+    log.info("Starting Speech-to-Speech AI Chatbot backend")
+    for error in config.validate_config():
+        log.warning("Configuration error, answers will fail: %s", error)
     yield
-    print("Shutting down.")
+    log.info("Shutting down")
 
 
 app = FastAPI(title="Antigravity Speech AI", lifespan=lifespan)
@@ -38,10 +40,42 @@ app = FastAPI(title="Antigravity Speech AI", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.ALLOWED_ORIGINS,
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------------------
+# Cross-site request protection
+# ---------------------------------------------------------------------------
+
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+def origin_allowed(headers) -> bool:
+    """
+    Stop other websites from using a visitor's browser to reach this server
+    (CORS does not cover WebSockets or plain form uploads). Requests without an
+    Origin header do not come from a web page and are accepted.
+    """
+    origin = headers.get("origin")
+    if not origin or origin in config.ALLOWED_ORIGINS:
+        return True
+    source = urlsplit(origin).hostname
+    hosts = {
+        urlsplit(f"//{value}").hostname
+        for value in (headers.get("host"), headers.get("x-forwarded-host"))
+        if value
+    }
+    # Same machine name as the server (any port), or both on this computer.
+    return bool(source) and (source in hosts or (source in LOOPBACK and bool(hosts & LOOPBACK)))
+
+
+@app.middleware("http")
+async def reject_cross_site_writes(request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and not origin_allowed(request.headers):
+        return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
+    return await call_next(request)
+
 
 # Singletons — initialised once at module load.
 rag_engine = RAGEngine()
@@ -49,6 +83,9 @@ memory_manager = MemoryManager(llm=rag_engine.rewrite_llm)
 edge_tts = EdgeTTS()
 
 _TTS_DONE = object()  # Sentinel: tells the TTS worker to exit cleanly.
+
+_documents_lock = asyncio.Lock()  # Upload, delete and reindex must not overlap.
+_background_tasks: set = set()  # Keeps fire-and-forget tasks from being garbage-collected.
 
 # ---------------------------------------------------------------------------
 # Health check
@@ -82,6 +119,8 @@ async def _read_limited(file: UploadFile, max_bytes: int) -> bytes | None:
 
 @app.post("/api/pdfs/upload")
 async def upload_pdfs(files: List[UploadFile] = File(...)):
+    if len(files) > config.MAX_FILES_PER_UPLOAD:
+        raise HTTPException(status_code=400, detail=f"Upload at most {config.MAX_FILES_PER_UPLOAD} files at a time.")
     max_bytes = config.MAX_UPLOAD_MB * 1024 * 1024
     ingested, failed = [], []
 
@@ -114,12 +153,18 @@ async def upload_pdfs(files: List[UploadFile] = File(...)):
             failed.append({"filename": safe_name, "error": "Uploaded PDF file is empty."})
             continue
 
-        file_path = config.DOCUMENTS_DIR / safe_name
-        backup = file_path.read_bytes() if file_path.exists() else None
-        try:
-            file_path.write_bytes(content)
-            res = await asyncio.to_thread(rag_engine.ingest_pdf, str(file_path), safe_name)
+        async with _documents_lock:
+            file_path = config.DOCUMENTS_DIR / safe_name
+            backup = await asyncio.to_thread(file_path.read_bytes) if file_path.exists() else None
+            try:
+                await asyncio.to_thread(file_path.write_bytes, content)
+                res = await asyncio.to_thread(rag_engine.ingest_pdf, str(file_path), safe_name)
+            except Exception as e:
+                log.error("Upload of %s failed: %s", safe_name, e)
+                res = {"status": "error", "message": "Could not save or index the file."}
+
             if res.get("status") == "success":
+                log.info("Document uploaded: %s", safe_name)
                 ingested.append({
                     "filename": safe_name,
                     "chunks": res.get("chunks_count"),
@@ -127,16 +172,10 @@ async def upload_pdfs(files: List[UploadFile] = File(...)):
                 })
             else:
                 if backup is not None:
-                    file_path.write_bytes(backup)
+                    await asyncio.to_thread(file_path.write_bytes, backup)
                 else:
                     file_path.unlink(missing_ok=True)
                 failed.append({"filename": safe_name, "error": res.get("message")})
-        except Exception as e:
-            if backup is not None:
-                file_path.write_bytes(backup)
-            else:
-                file_path.unlink(missing_ok=True)
-            failed.append({"filename": safe_name, "error": str(e)})
 
     status = "success" if ingested and not failed else ("partial_success" if ingested else "error")
     return {"status": status, "ingested": ingested, "failed": failed}
@@ -151,14 +190,20 @@ async def list_pdfs():
 async def delete_pdf(filename: str):
     if not rag_engine._is_safe_filename(filename):
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    if not await asyncio.to_thread(rag_engine.delete_pdf, filename):
+    async with _documents_lock:
+        deleted = await asyncio.to_thread(rag_engine.delete_pdf, filename)
+    if not deleted:
         raise HTTPException(status_code=404, detail="File not found.")
+    log.info("Document deleted: %s", filename)
     return {"status": "success", "message": f"Successfully deleted {filename}"}
 
 
 @app.post("/api/pdfs/reindex")
 async def reindex_pdfs():
-    return await asyncio.to_thread(rag_engine.reindex_all)
+    async with _documents_lock:
+        result = await asyncio.to_thread(rag_engine.reindex_all)
+    log.info("Documents reindexed: %d ok, %d failed", len(result["ingested"]), len(result["errors"]))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +222,16 @@ class SessionState:
         self.llm_task: asyncio.Task | None = None
         self.tts_task: asyncio.Task | None = None
         self.is_ai_speaking: bool = False
+        self.question_times: deque[float] = deque()
+
+    def allow_question(self) -> bool:
+        now = time.monotonic()
+        while self.question_times and now - self.question_times[0] > 60:
+            self.question_times.popleft()
+        if len(self.question_times) >= config.MAX_QUESTIONS_PER_MINUTE:
+            return False
+        self.question_times.append(now)
+        return True
 
     def cancel_active(self, reason: str = "new query") -> tuple:
         """Cancel active tasks. Returns (llm_task, tts_task) so the caller can await them."""
@@ -184,7 +239,7 @@ class SessionState:
         for task, label in ((llm, "LLM"), (tts, "TTS")):
             if task and not task.done():
                 task.cancel()
-                print(f"[Session] {label} task cancelled ({reason}).")
+                log.debug("%s task cancelled (%s)", label, reason)
         self.llm_task = self.tts_task = None
         return llm, tts
 
@@ -209,7 +264,6 @@ async def tts_worker(
     Performance: sentence N+1 is synthesised concurrently while sentence N is
     in flight to the client, hiding the Edge TTS round-trip behind network I/O.
     """
-    print(f"[TTS:{gen_id}] Worker started — lang={language_code}")
     spoken = 0
 
     def active() -> bool:
@@ -231,11 +285,9 @@ async def tts_worker(
                 item, task = await queue.get(), None
 
             if item is _TTS_DONE:
-                print(f"[TTS:{gen_id}] Sentinel — done.")
                 break
 
             if not active():
-                print(f"[TTS:{gen_id}] Superseded — stopping.")
                 break
 
             audio = await task if task else b""
@@ -254,11 +306,11 @@ async def tts_worker(
                     "generationId": gen_id,
                 })
                 spoken += 1
-                print(f"[TTS:{gen_id}] Sent #{spoken} ({len(audio):,} B): '{item[:50]}'")
+                log.debug("gen=%s sent audio #%d (%d bytes)", gen_id, spoken, len(audio))
             elif not audio:
-                print(f"[TTS:{gen_id}] Empty audio: '{item[:50]}'")
+                log.warning("gen=%s no audio for a %d character sentence", gen_id, len(item))
 
-        print(f"[TTS:{gen_id}] Done — {spoken} sentence(s) spoken.")
+        log.info("gen=%s spoke %d sentence(s)", gen_id, spoken)
 
     finally:
         if upcoming and upcoming[1] and not upcoming[1].done():
@@ -283,7 +335,7 @@ async def run_response_pipeline(
     All state mutations are guarded by gen_id: a finalising old pipeline
     cannot corrupt a newly started one.
     """
-    print(f"[Pipeline:{gen_id}] Starting — '{text[:60]}'")
+    started = time.monotonic()
     state.active_generation_id = gen_id
     state.is_ai_speaking = True
 
@@ -318,18 +370,15 @@ async def run_response_pipeline(
         tts_task = asyncio.create_task(tts_worker(queue, websocket, state, gen_id, lc))
         state.tts_task = tts_task
         tts_started = True
-        print(f"[Pipeline:{gen_id}] TTS worker started (lang={lc}).")
 
     try:
         async for event in rag_engine.stream_query(text, history, summary=summary):
             if not active():
-                print(f"[Pipeline:{gen_id}] Superseded mid-stream.")
                 break
 
             if event["type"] == "language":
                 lang_code = event.get("language_code", "en")
                 lang_name = event.get("language_name", "English")
-                print(f"[Pipeline:{gen_id}] Language: {lang_name} ({lang_code})")
                 await websocket.send_json({
                     "type": "language-detected",
                     "language_name": lang_name,
@@ -346,7 +395,6 @@ async def run_response_pipeline(
                 full_response += chunk
                 await websocket.send_json({"type": "llm-chunk", "text": chunk, "generationId": gen_id})
                 for sentence in buf.add_text(chunk):
-                    print(f"[Pipeline:{gen_id}] Queued: '{sentence[:60]}'")
                     await queue.put(sentence)
 
             elif event["type"] == "error":
@@ -369,12 +417,10 @@ async def run_response_pipeline(
             return
 
         for sentence in buf.flush():
-            print(f"[Pipeline:{gen_id}] Queued (flush): '{sentence[:60]}'")
             await queue.put(sentence)
 
         if tts_task:
             await queue.put(_TTS_DONE)
-            print(f"[Pipeline:{gen_id}] Sentinel queued.")
             # Await the worker itself, so a worker that fails cannot hang the pipeline.
             await tts_task
 
@@ -382,21 +428,23 @@ async def run_response_pipeline(
         if active():
             sum_task = asyncio.create_task(session.summarize_if_needed())
             sum_task.add_done_callback(
-                lambda t: print(f"[Memory] Summarization task failed: {t.exception()}") if not t.cancelled() and t.exception() else None
+                lambda t: log.error("Summarization failed: %s", t.exception()) if not t.cancelled() and t.exception() else None
             )
+            _background_tasks.add(sum_task)
+            sum_task.add_done_callback(_background_tasks.discard)
             await websocket.send_json({"type": "response-complete", "generationId": gen_id})
-            print(f"[Pipeline:{gen_id}] Complete — {len(full_response)} chars.")
+            log.info("gen=%s answered in %.1fs (%d chars, %s)", gen_id, time.monotonic() - started, len(full_response), lang_code)
 
     except asyncio.CancelledError:
-        print(f"[Pipeline:{gen_id}] Cancelled.")
+        log.info("gen=%s interrupted", gen_id)
         remember()
         raise
     except Exception as e:
-        print(f"[Pipeline:{gen_id}] Error: {e}")
+        log.exception("gen=%s failed", gen_id)
         try:
             await websocket.send_json({
                 "type": "error",
-                "message": f"An error occurred: {str(e)}",
+                "message": error_message(e),
                 "generationId": gen_id,
             })
         except Exception:
@@ -410,9 +458,6 @@ async def run_response_pipeline(
                 pass
         if state.active_generation_id == gen_id:
             state.is_ai_speaking = False
-            print(f"[Pipeline:{gen_id}] Released is_ai_speaking.")
-        else:
-            print(f"[Pipeline:{gen_id}] Finalised — gen {state.active_generation_id} now active.")
 
 
 # ---------------------------------------------------------------------------
@@ -421,8 +466,11 @@ async def run_response_pipeline(
 
 @app.websocket("/ws/chat/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str):
+    if not origin_allowed(websocket.headers):
+        await websocket.close(code=1008)  # Policy violation.
+        return
     await websocket.accept()
-    print(f"[WS] Connected: {session_id}")
+    log.info("Session %s connected", session_id)
     state = SessionState()
     await websocket.send_json({"type": "connection-status", "status": "ready"})
 
@@ -441,18 +489,23 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                     gen_id = data.get("generationId")
                     if not text:
                         continue
-                    print(f"[WS:{session_id}] text-query gen={gen_id}: '{text[:60]}'")
+                    refusal = None
+                    if len(text) > config.MAX_QUERY_CHARS:
+                        refusal = f"Question is too long (limit {config.MAX_QUERY_CHARS} characters)."
+                    elif not state.allow_question():
+                        refusal = "Too many questions in a minute. Please wait a moment."
+                    if refusal:
+                        await websocket.send_json({"type": "error", "message": refusal, "generationId": gen_id})
+                        continue
                     old_llm, old_tts = state.cancel_active("new query")
                     tasks = [t for t in (old_llm, old_tts) if t]
                     if tasks:
                         await asyncio.gather(*tasks, return_exceptions=True)
-                        print(f"[WS:{session_id}] Old tasks terminated.")
                     state.llm_task = asyncio.create_task(
                         run_response_pipeline(text, session_id, websocket, state, gen_id)
                     )
 
                 elif msg_type == "interrupt":
-                    print(f"[WS:{session_id}] Barge-in — cancelling gen={state.active_generation_id}.")
                     old_llm, old_tts = state.cancel_active("barge-in")
                     state.active_generation_id = None
                     state.is_ai_speaking = False
@@ -475,13 +528,12 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
 
             except json.JSONDecodeError:
                 await websocket.send_json({"type": "error", "message": "Malformed JSON message."})
-            except Exception as e:
-                print(f"[WS:{session_id}] Message handling error: {e}")
+            except Exception:
+                log.exception("Session %s: message handling failed", session_id)
 
     except WebSocketDisconnect:
-        print(f"[WS] Disconnected: {session_id}")
+        log.info("Session %s disconnected", session_id)
     except Exception as e:
-        print(f"[WS] Loop error {session_id}: {e}")
+        log.error("Session %s closed with an error: %s", session_id, e)
     finally:
         state.cancel_active("session end")
-        print(f"[WS] Session cleaned up: {session_id}")

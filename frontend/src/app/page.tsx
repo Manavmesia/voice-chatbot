@@ -2,37 +2,19 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
+import { DebugLog, dbg } from './components/DebugLog';
 import { FormattedMessage } from './components/FormattedMessage';
+import { Visualizer } from './components/Visualizer';
+import { SPEECH_LANGUAGES } from './languages';
+import type { AssistantStatus, ConnectionStatus } from './types';
 import { isStopCommand, stripEcho, userSpeech } from './echo';
 
-const API_BASE = '';
 const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE ?? 'ws://localhost:8000';
 
-// ---------------------------------------------------------------------------
-// Debug logger — shows a live event log in the UI so we can see exactly what
-// the speech recognition and TTS state machine is doing without opening DevTools.
-// ---------------------------------------------------------------------------
-const MAX_LOG = 40;
 // How long after playback the mic may still be hearing the end of it.
 const ECHO_TAIL_MS = 1500;
-type LogEntry = { t: string; msg: string };
-let _logListeners: Array<(e: LogEntry) => void> = [];
-function dbg(msg: string) {
-  const now = new Date();
-  const t = `${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}.${String(now.getMilliseconds()).padStart(3,'0')}`;
-  console.log(`[DBG ${t}] ${msg}`);
-  const entry = { t, msg };
-  _logListeners.forEach(fn => fn(entry));
-}
-function useDebugLog() {
-  const [log, setLog] = useState<LogEntry[]>([]);
-  useEffect(() => {
-    const fn = (e: LogEntry) => setLog(prev => [e, ...prev].slice(0, MAX_LOG));
-    _logListeners.push(fn);
-    return () => { _logListeners = _logListeners.filter(x => x !== fn); };
-  }, []);
-  return log;
-}
+// Matches proxyClientMaxBodySize in next.config.ts, less room for form encoding.
+const MAX_UPLOAD_BYTES = 199 * 1024 * 1024;
 
 interface SpeechRecognitionResultItem {
   transcript: string;
@@ -86,12 +68,11 @@ interface Message {
 }
 
 export default function Home() {
-  const debugLog = useDebugLog();
   const [pdfs, setPdfs] = useState<PDFFile[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [partialTranscript, setPartialTranscript] = useState<string>('');
-  const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
-  const [assistantStatus, setAssistantStatus] = useState<'idle' | 'listening' | 'thinking' | 'speaking'>('idle');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
+  const [assistantStatus, setAssistantStatus] = useState<AssistantStatus>('idle');
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [isReindexing, setIsReindexing] = useState<boolean>(false);
@@ -109,12 +90,10 @@ export default function Home() {
   const wsRef = useRef<WebSocket | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const animationRef = useRef<number | null>(null);
   const generationIdRef = useRef<number>(0);
-  const assistantStatusRef = useRef<'idle' | 'listening' | 'thinking' | 'speaking'>('idle');
+  const assistantStatusRef = useRef<AssistantStatus>('idle');
   const isResponseStreamingRef = useRef<boolean>(false);
-  const connectionStatusRef = useRef<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const connectionStatusRef = useRef<ConnectionStatus>('disconnected');
   const isRecordingRef = useRef<boolean>(false);
   const speechLangRef = useRef<string>('en-US');
   // Text of the latest reply, used to recognise the assistant's own voice.
@@ -122,15 +101,16 @@ export default function Home() {
   const playbackEndedAtRef = useRef<number>(0);
   // True from the moment speech cuts off a reply until that phrase is final.
   const bargingInRef = useRef<boolean>(false);
+  const micRestartDelayRef = useRef<number>(100);
 
   const disconnectSessionRef = useRef<() => void>(() => {});
   
-  const updateAssistantStatus = useCallback((status: 'idle' | 'listening' | 'thinking' | 'speaking') => {
+  const updateAssistantStatus = useCallback((status: AssistantStatus) => {
     assistantStatusRef.current = status;
     setAssistantStatus(status);
   }, []);
 
-  const updateConnectionStatus = useCallback((status: 'disconnected' | 'connecting' | 'connected') => {
+  const updateConnectionStatus = useCallback((status: ConnectionStatus) => {
     connectionStatusRef.current = status;
     setConnectionStatus(status);
   }, []);
@@ -146,7 +126,7 @@ export default function Home() {
   // Fetch PDFs from the backend
   const fetchPDFs = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/pdfs/list`);
+      const res = await fetch('/api/pdfs/list');
       if (res.ok) {
         const data = await res.json();
         setPdfs(data);
@@ -164,7 +144,7 @@ export default function Home() {
   useEffect(() => {
     sessionIdRef.current = `session_${Math.random().toString(36).substring(2, 11)}`;
     let cancelled = false;
-    fetch(`${API_BASE}/api/pdfs/list`)
+    fetch('/api/pdfs/list')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && Array.isArray(data)) {
@@ -186,7 +166,7 @@ export default function Home() {
   
   // Core upload logic
   const uploadFiles = async (files: FileList) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || isUploading) return;
     
     // Filter to only PDF files
     const pdfFiles = Array.from(files).filter(
@@ -197,6 +177,12 @@ export default function Home() {
       return;
     }
 
+    // The server limits each file; this keeps a whole request within the proxy's limit.
+    if (pdfFiles.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_BYTES) {
+      alert('Please upload at most 200 MB at a time.');
+      return;
+    }
+
     setIsUploading(true);
     const formData = new FormData();
     for (let i = 0; i < pdfFiles.length; i++) {
@@ -204,7 +190,7 @@ export default function Home() {
     }
     
     try {
-      const res = await fetch(`${API_BASE}/api/pdfs/upload`, {
+      const res = await fetch(`/api/pdfs/upload`, {
         method: 'POST',
         body: formData,
       });
@@ -263,7 +249,7 @@ export default function Home() {
     if (!confirm(`Are you sure you want to delete ${filename}?`)) return;
     
     try {
-      const res = await fetch(`${API_BASE}/api/pdfs/delete/${encodeURIComponent(filename)}`, {
+      const res = await fetch(`/api/pdfs/delete/${encodeURIComponent(filename)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -282,7 +268,7 @@ export default function Home() {
   const handleReindex = async () => {
     setIsReindexing(true);
     try {
-      const res = await fetch(`${API_BASE}/api/pdfs/reindex`, {
+      const res = await fetch(`/api/pdfs/reindex`, {
         method: 'POST',
       });
       if (res.ok) {
@@ -407,6 +393,7 @@ export default function Home() {
     };
 
     rec.onresult = (event: SpeechRecognitionEventLike) => {
+      micRestartDelayRef.current = 100;
       let interim = '';
       let final = '';
       for (let i = event.resultIndex; i < event.results.length; ++i) {
@@ -470,6 +457,9 @@ export default function Home() {
       dbg(`STT onerror: ${err.error}`);
       if (err.error === 'no-speech') return; // normal silence — onend restarts
       setIsRecording(false);
+      if (err.error === 'network') {
+        micRestartDelayRef.current = Math.min(micRestartDelayRef.current * 2, 5000);
+      }
       const fatalErrors = ['not-allowed', 'audio-capture', 'service-not-allowed'];
       if (fatalErrors.includes(err.error)) {
         rec.onend = null;
@@ -496,7 +486,7 @@ export default function Home() {
       // requestAnimationFrame, still runs when the tab is in the background.
       setTimeout(() => {
         if (!recognitionRef.current) startSpeechRecognitionRef.current();
-      }, 100);
+      }, micRestartDelayRef.current);
     };
 
     recognitionRef.current = rec;
@@ -610,18 +600,7 @@ export default function Home() {
             setDetectedLanguage(data.language_name || '');
             // Map backend ISO code back to a BCP-47 tag the browser STT understands.
             if (data.language_code) {
-              const langMap: Record<string, string> = {
-                en: 'en-US', hi: 'hi-IN', gu: 'gu-IN', mr: 'mr-IN',
-                ta: 'ta-IN', te: 'te-IN', kn: 'kn-IN', ml: 'ml-IN',
-                bn: 'bn-IN', pa: 'pa-IN', fr: 'fr-FR', de: 'de-DE',
-                es: 'es-ES', it: 'it-IT', pt: 'pt-BR', ar: 'ar-SA',
-                zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU',
-                nl: 'nl-NL', tr: 'tr-TR', pl: 'pl-PL', sv: 'sv-SE',
-                da: 'da-DK', fi: 'fi-FI', no: 'nb-NO', cs: 'cs-CZ',
-                sk: 'sk-SK', ro: 'ro-RO', hu: 'hu-HU', uk: 'uk-UA',
-                vi: 'vi-VN', th: 'th-TH', id: 'id-ID', ms: 'ms-MY',
-              };
-              const bcp47 = langMap[data.language_code] ?? speechLangRef.current;
+              const bcp47 = SPEECH_LANGUAGES[data.language_code]?.tag ?? speechLangRef.current;
               if (bcp47 !== speechLangRef.current) {
                 dbg(`language-detected: switching STT lang ${speechLangRef.current} → ${bcp47}`);
                 speechLangRef.current = bcp47;
@@ -744,240 +723,6 @@ export default function Home() {
     }
   };
   
-  // Dynamic Canvas Waveform Visualizer
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    
-    const handleResize = () => {
-      if (canvas && canvas.parentElement) {
-        canvas.width = canvas.parentElement.clientWidth || 400;
-        canvas.height = 140;
-      }
-    };
-    window.addEventListener('resize', handleResize);
-    handleResize();
-    
-    let phase = 0;
-    
-    const drawWavyCircle = (
-      context: CanvasRenderingContext2D,
-      cx: number,
-      cy: number,
-      radius: number,
-      noiseAmplitude: number,
-      noiseFrequency: number,
-      noisePhase: number,
-      color: string,
-      audioData: Uint8Array | null,
-      isFilled = true
-    ) => {
-      context.beginPath();
-      const numPoints = 80;
-      for (let i = 0; i <= numPoints; i++) {
-        const angle = (i / numPoints) * Math.PI * 2;
-        
-        let freqFactor = 0;
-        if (audioData && audioData.length > 0) {
-          const bin = Math.floor((Math.abs(Math.sin(angle * 3)) * audioData.length) / 2) % audioData.length;
-          freqFactor = audioData[bin] / 255;
-        }
-        
-        const noise = Math.sin(angle * noiseFrequency + noisePhase) * noiseAmplitude * (0.2 + 0.8 * freqFactor);
-        const currentR = Math.max(5, radius + noise);
-        const x = cx + Math.cos(angle) * currentR;
-        const y = cy + Math.sin(angle) * currentR;
-        
-        if (i === 0) {
-          context.moveTo(x, y);
-        } else {
-          context.lineTo(x, y);
-        }
-      }
-      context.closePath();
-      if (isFilled) {
-        context.fillStyle = color;
-        context.fill();
-      } else {
-        context.strokeStyle = color;
-        context.lineWidth = 1.5;
-        context.stroke();
-      }
-    };
-    
-    const render = () => {
-      if (!ctx || !canvas) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      
-      const width = canvas.width;
-      const height = canvas.height;
-      const centerX = width / 2;
-      const centerY = height / 2;
-      
-      const currentAssistantStatus = assistantStatusRef.current;
-      const currentConnectionStatus = connectionStatusRef.current;
-      const currentlyRecording = isRecordingRef.current;
-
-      // State A: AI is Speaking -> draw reactive fluid orb
-      if (currentAssistantStatus === 'speaking') {
-        const audioData = audioPlayer.getAnalyserData();
-        let volume = 0;
-        if (audioData && audioData.length > 0) {
-          let sum = 0;
-          for (let i = 0; i < audioData.length; i++) {
-            sum += audioData[i];
-          }
-          volume = sum / audioData.length;
-        }
-        
-        const baseRadius = 35;
-        const volumeBoost = (volume / 255) * 20;
-        const pulse = 1 + Math.sin(phase * 1.5) * 0.04;
-        const r = (baseRadius + volumeBoost) * pulse;
-        
-        ctx.shadowBlur = 0;
-        
-        // Layer 1: Outer faint wavy ring
-        drawWavyCircle(ctx, centerX, centerY, r * 1.35, 12, 5, phase * 0.8, 'rgba(255, 255, 255, 0.08)', audioData, false);
-        
-        // Layer 2: Middle overlapping semi-transparent fluid shapes
-        drawWavyCircle(ctx, centerX, centerY, r * 1.2, 8, 4, -phase * 1.2, 'rgba(115, 115, 115, 0.12)', audioData, true);
-        drawWavyCircle(ctx, centerX, centerY, r * 1.05, 6, 6, phase * 1.4, 'rgba(255, 255, 255, 0.08)', audioData, true);
-        
-        // Layer 3: Solid Core glowing Orb
-        const grad = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, r * 0.85);
-        grad.addColorStop(0, '#ffffff');
-        grad.addColorStop(0.7, '#d4d4d4');
-        grad.addColorStop(1, '#737373');
-        
-        ctx.shadowBlur = 25;
-        ctx.shadowColor = 'rgba(255, 255, 255, 0.45)';
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r * 0.85, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      // State B: Listening -> Draw active white pulsing orb + expanding rings
-      else if (currentAssistantStatus === 'listening' || (currentlyRecording && currentAssistantStatus !== 'thinking')) {
-        const r = 35 + Math.sin(phase * 2.5) * 2;
-        
-        ctx.shadowBlur = 0;
-        const numRings = 2;
-        for (let i = 0; i < numRings; i++) {
-          const ringProgress = ((phase * 0.08 + i * 0.5) % 1.0);
-          const ringRadius = r + ringProgress * 45;
-          const ringOpacity = (1 - ringProgress) * 0.35;
-          ctx.strokeStyle = `rgba(255, 255, 255, ${ringOpacity})`;
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(centerX, centerY, ringRadius, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-        
-        const grad = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, r);
-        grad.addColorStop(0, '#ffffff');
-        grad.addColorStop(1, '#a3a3a3');
-        
-        ctx.shadowBlur = 15;
-        ctx.shadowColor = 'rgba(255, 255, 255, 0.3)';
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      // State C: Thinking -> Loading/processing rotating circle loader
-      else if (currentAssistantStatus === 'thinking') {
-        const r = 33 + Math.sin(phase * 1.5) * 1.2;
-        
-        const grad = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, r);
-        grad.addColorStop(0, '#e5e5e5');
-        grad.addColorStop(1, '#737373');
-        
-        ctx.shadowBlur = 12;
-        ctx.shadowColor = 'rgba(255, 255, 255, 0.2)';
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r, 0, Math.PI * 2);
-        ctx.fill();
-        
-        ctx.shadowBlur = 0;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r + 10, 0, Math.PI * 2);
-        ctx.stroke();
-        
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r + 10, phase * 0.8, phase * 0.8 + Math.PI * 0.6);
-        ctx.stroke();
-      }
-      // State D: Connected but Idle -> calm, slow breathing gray orb + subtle background wave
-      else if (currentConnectionStatus === 'connected') {
-        const r = 32 + Math.sin(phase * 0.6) * 1.5;
-        
-        ctx.shadowBlur = 0;
-        ctx.strokeStyle = 'rgba(115, 115, 115, 0.15)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let x = 0; x < width; x += 5) {
-          const y = centerY + Math.sin(x * 0.01 + phase * 0.4) * 4;
-          if (x === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-        
-        const grad = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, r);
-        grad.addColorStop(0, '#a3a3a3');
-        grad.addColorStop(1, '#404040');
-        
-        ctx.shadowBlur = 8;
-        ctx.shadowColor = 'rgba(255, 255, 255, 0.08)';
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      // State E: Disconnected -> static faint dashed line + dark orb
-      else {
-        const r = 30;
-        ctx.shadowBlur = 0;
-        
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(0, centerY);
-        ctx.lineTo(centerX - r - 10, centerY);
-        ctx.moveTo(centerX + r + 10, centerY);
-        ctx.lineTo(width, centerY);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        
-        ctx.fillStyle = '#171717';
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(centerX, centerY, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-      
-      phase += 0.04;
-      animationRef.current = requestAnimationFrame(render);
-    };
-    
-    render();
-    
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      if (animationRef.current) cancelAnimationFrame(animationRef.current);
-    };
-  }, [audioPlayer]);
-
   return (
     <main className="max-w-7xl mx-auto p-4 md:p-8 flex flex-col gap-6 min-h-screen">
       
@@ -1008,19 +753,9 @@ export default function Home() {
             className="px-2.5 py-1.5 rounded-lg bg-neutral-900 border border-white/10 text-xs text-neutral-300 focus:outline-none focus:border-neutral-500"
             title="Speech input language"
           >
-            <option value="en-US">Voice: English (US)</option>
-            <option value="hi-IN">Voice: Hindi</option>
-            <option value="gu-IN">Voice: Gujarati</option>
-            <option value="mr-IN">Voice: Marathi</option>
-            <option value="ta-IN">Voice: Tamil</option>
-            <option value="te-IN">Voice: Telugu</option>
-            <option value="bn-IN">Voice: Bengali</option>
-            <option value="es-ES">Voice: Spanish</option>
-            <option value="fr-FR">Voice: French</option>
-            <option value="de-DE">Voice: German</option>
-            <option value="ja-JP">Voice: Japanese</option>
-            <option value="zh-CN">Voice: Chinese</option>
-            <option value="ar-SA">Voice: Arabic</option>
+            {Object.values(SPEECH_LANGUAGES).map(({ tag, name }) => (
+              <option key={tag} value={tag}>Voice: {name}</option>
+            ))}
           </select>
 
 
@@ -1091,7 +826,7 @@ export default function Home() {
               onDragOver={handleDrag}
               onDragLeave={handleDrag}
               onDrop={handleDrop}
-              className={`border border-dashed rounded-xl p-6 flex flex-col items-center justify-center cursor-pointer transition-all duration-200 text-center ${
+              className={`focus-within:ring-2 focus-within:ring-white/60 border border-dashed rounded-xl p-6 flex flex-col items-center justify-center cursor-pointer transition-all duration-200 text-center ${
                 dragActive 
                   ? 'border-white bg-neutral-900 scale-[1.02]' 
                   : 'border-neutral-800 hover:border-neutral-500 hover:bg-neutral-900/40'
@@ -1103,7 +838,8 @@ export default function Home() {
                 accept=".pdf"
                 onChange={handleFileUpload}
                 disabled={isUploading}
-                className="hidden"
+                aria-label="Upload PDF documents"
+                className="sr-only"
               />
               <svg className={`w-10 h-10 mb-2 transition-transform duration-200 ${dragActive ? 'text-white scale-110' : 'text-neutral-500'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -1111,13 +847,13 @@ export default function Home() {
               <span className={`text-sm font-medium transition-colors duration-200 ${dragActive ? 'text-neutral-200' : 'text-slate-300'}`}>
                 {isUploading ? 'Uploading & Indexing...' : dragActive ? 'Drop your PDFs here!' : 'Drag & Drop or click to upload'}
               </span>
-              <span className="text-xs text-neutral-500 mt-1">Only .pdf supported</span>
+              <span className="text-xs text-neutral-400 mt-1">Only .pdf supported</span>
             </label>
             
             {/* List of active PDFs */}
             <div className="flex flex-col gap-2 overflow-y-auto max-h-[30vh]">
               {pdfs.length === 0 ? (
-                <div className="text-center py-6 text-slate-500 text-sm">
+                <div className="text-center py-6 text-slate-400 text-sm">
                   No documents uploaded. Index a PDF to start grounding the AI.
                 </div>
               ) : (
@@ -1128,7 +864,7 @@ export default function Home() {
                   >
                     <div className="flex flex-col gap-0.5 truncate pr-2">
                       <span className="font-medium text-slate-200 truncate">{pdf.filename}</span>
-                      <span className="text-xs text-slate-500">
+                      <span className="text-xs text-slate-400">
                         {(pdf.size_bytes / 1024 / 1024).toFixed(2)} MB • {pdf.chunks_count} chunks
                         {pdf.status === 'not_indexed' && (
                           <span className="ml-1.5 text-amber-400 font-medium">• Not indexed</span>
@@ -1139,6 +875,7 @@ export default function Home() {
                       onClick={() => handleDeletePDF(pdf.filename)}
                       className="cursor-pointer p-1.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 transition-all duration-100"
                       title="Delete document"
+                      aria-label={`Delete ${pdf.filename}`}
                     >
                       <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
@@ -1157,8 +894,12 @@ export default function Home() {
           {/* Voice Display & visualizer */}
           <div className="glass-panel rounded-2xl p-6 flex flex-col items-center justify-center gap-4 relative overflow-hidden">
             
-            {/* Visualizer canvas */}
-            <canvas ref={canvasRef} className="w-full h-[140px] block" />
+            <Visualizer
+              statusRef={assistantStatusRef}
+              connectionRef={connectionStatusRef}
+              recordingRef={isRecordingRef}
+              getAnalyserData={audioPlayer.getAnalyserData}
+            />
             
             {/* Dynamic Status bubble + interrupt button */}
             <div className="flex items-center gap-3">
@@ -1200,9 +941,9 @@ export default function Home() {
               </button>
             </div>
             
-            <div className="flex flex-col gap-4 flex-grow">
+            <div role="log" aria-label="Conversation" className="flex flex-col gap-4 flex-grow">
               {messages.length === 0 && !partialTranscript && (
-                <div className="flex-grow flex items-center justify-center text-slate-500 text-sm py-12">
+                <div className="flex-grow flex items-center justify-center text-slate-400 text-sm py-12">
                   No conversation logs yet. Click &apos;Start Conversation&apos; and speak into your mic.
                 </div>
               )}
@@ -1217,7 +958,7 @@ export default function Home() {
                   }`}
                 >
                   {/* Speaker Label */}
-                  <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
                     {msg.role === 'user' ? 'You' : 'AI Assistant'}
                   </span>
 
@@ -1247,7 +988,7 @@ export default function Home() {
               {/* Real-time partial transcript bubble */}
               {partialTranscript && (
                 <div className="flex flex-col gap-1 max-w-[85%] self-end items-end animate-pulse">
-                  <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">You (speaking)</span>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">You (speaking)</span>
                   <div className="p-3 rounded-2xl text-sm bg-neutral-800/40 text-neutral-300 border border-neutral-800 rounded-tr-none">
                     {partialTranscript}...
                   </div>
@@ -1264,6 +1005,8 @@ export default function Home() {
               type="text"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
+              aria-label="Question"
+              maxLength={4000}
               placeholder={connectionStatus === 'connected' ? "Type a question manually..." : "Start conversation to type..."}
               disabled={connectionStatus !== 'connected'}
               className="flex-grow bg-neutral-950 border border-white/5 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-neutral-400 transition-colors disabled:opacity-50"
@@ -1281,20 +1024,7 @@ export default function Home() {
         
       </div>
 
-      {/* ── Debug overlay (development only) ─────────────────────────────────── */}
-      {process.env.NODE_ENV !== 'production' && (
-      <div className="fixed bottom-4 right-4 w-[420px] max-h-[280px] overflow-y-auto rounded-xl bg-black/90 border border-white/10 p-3 font-mono text-[10px] leading-4 text-green-400 z-50 shadow-2xl">
-        <div className="text-white/50 mb-1 font-bold tracking-widest text-[9px]">STT / TTS DEBUG LOG</div>
-        {debugLog.length === 0 && <div className="text-white/30">No events yet…</div>}
-        {debugLog.map((e, i) => (
-          <div key={i} className="border-b border-white/5 py-0.5">
-            <span className="text-white/40 mr-1">{e.t}</span>
-            <span>{e.msg}</span>
-          </div>
-        ))}
-      </div>
-      )}
-
+      <DebugLog />
     </main>
   );
 }

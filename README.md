@@ -32,7 +32,7 @@ Real-time, full-duplex Speech-to-Speech AI Voice Assistant grounded strictly in 
 cd backend
 python -m venv venv
 source venv/bin/activate       # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 
 cp .env.example .env
 # Edit .env and set GROQ_API_KEY=your_key_here
@@ -65,7 +65,7 @@ cp backend/.env.example backend/.env
 docker compose up --build
 ```
 
-App runs at [http://localhost:3000](http://localhost:3000).
+App runs at [http://localhost:3000](http://localhost:3000). Ports are published to this computer only.
 PDF data and ChromaDB index persist in the `backend_data` Docker volume.
 
 ---
@@ -86,9 +86,8 @@ Required environment variables:
 |---|---|
 | `GROQ_API_KEY` | Your Groq API key |
 | `ALLOWED_ORIGINS` | Comma-separated frontend URLs (e.g. `https://app.yourdomain.com`) |
-| `DATA_DIR` | Path to the persistent data directory |
-| `GROQ_MODEL` | (optional) Groq model name, default `llama-3.3-70b-versatile` |
-| `TTS_VOICE` | (optional) Edge TTS voice name |
+| `DATA_DIR` | Persistent data directory (relative paths are relative to `backend/`) |
+| `GROQ_MODEL` | (optional) Groq model name, default `qwen/qwen3.8-27b` |
 | `TTS_RATE` | (optional) TTS speaking rate, e.g. `-10%` |
 | `MAX_UPLOAD_MB` | (optional) Max PDF upload size in MB, default `50` |
 
@@ -105,6 +104,22 @@ Required environment variables:
 |---|---|
 | `BACKEND_URL` | Backend URL for server-side proxy rewrites (e.g. `https://api.yourdomain.com`) |
 | `NEXT_PUBLIC_WS_BASE` | WebSocket URL used by the browser (e.g. `wss://api.yourdomain.com`) |
+
+---
+
+## Data and backups
+
+Everything persistent is in the data directory: `documents/` (your PDFs) and `chroma/` (the search index). Back up `documents/`; the index can be rebuilt from it with **Re-index All**. Conversation history is kept in memory only and is lost on restart.
+
+```bash
+docker compose cp backend:/app/data ./backup   # Docker deployment
+```
+
+---
+
+## Security
+
+There is **no login**. Anyone who can reach the backend can upload, delete and query documents, so put authentication in front of it before exposing it to a network. Requests from other websites are rejected (see `ALLOWED_ORIGINS`).
 
 ---
 
@@ -129,7 +144,7 @@ See [`frontend/.env.example`](frontend/.env.example) for all options.
 │   │   ├── main.py         # FastAPI app, WebSocket pipeline
 │   │   ├── memory.py       # Per-session conversation memory
 │   │   ├── rag.py          # RAG engine: language detection, retrieval, LLM
-│   │   └── speech.py       # Edge TTS synthesis + sentence buffering
+│   │   └── speech.py       # Voice per language, Edge TTS, sentence buffering
 │   ├── .env.example
 │   ├── Dockerfile
 │   └── requirements.txt
@@ -151,6 +166,10 @@ See [`frontend/.env.example`](frontend/.env.example) for all options.
 └── README.md
 ```
 
+## Debugging
+
+Open the app with `?debug` (for example `http://localhost:3000/?debug`) to see a live log of speech recognition and playback.
+
 ## Running the tests
 
 Neither suite needs an API key or a microphone.
@@ -164,3 +183,5 @@ cd frontend
 npx playwright install chromium   # first time only
 npm test
 ```
+
+GitHub Actions runs lint, type checks, dependency audits and both suites on every push and pull request (`.github/workflows/ci.yml`).

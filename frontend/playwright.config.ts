@@ -11,7 +11,8 @@ export default defineConfig({
   use: { baseURL: `http://localhost:${PORT}`, trace: 'retain-on-failure' },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: {
-    command: `npm run build && npx next start -p ${PORT}`,
+    // The same standalone server the Docker image runs.
+    command: `npm run build && cp -r public .next/standalone/ && cp -r .next/static .next/standalone/.next/ && PORT=${PORT} node .next/standalone/server.js`,
     url: `http://localhost:${PORT}`,
     reuseExistingServer: false,
     timeout: 180_000,

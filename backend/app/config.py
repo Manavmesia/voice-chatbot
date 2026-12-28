@@ -6,7 +6,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 
 # ── Storage ────────────────────────────────────────────────────────────────────
-DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
+# A relative DATA_DIR is relative to backend/, not to wherever the server was started.
+DATA_DIR = BASE_DIR / os.getenv("DATA_DIR", "data")
 DOCUMENTS_DIR = DATA_DIR / "documents"
 CHROMA_DIR = DATA_DIR / "chroma"
 
@@ -15,18 +16,21 @@ CHROMA_DIR.mkdir(parents=True, exist_ok=True)
 
 # ── Groq AI ────────────────────────────────────────────────────────────────────
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
 
 # ── TTS ────────────────────────────────────────────────────────────────────────
-TTS_VOICE = os.getenv("TTS_VOICE", "en-US-EmmaMultilingualNeural")
 TTS_RATE = os.getenv("TTS_RATE", "-10%")
+# Give up on a sentence rather than stall the whole reply.
+TTS_TIMEOUT_SECONDS = 20
 
 # ── Server ─────────────────────────────────────────────────────────────────────
-HOST = os.getenv("HOST", "0.0.0.0")
-try:
-    PORT: int = int(os.getenv("PORT", "8000"))
-except ValueError:
-    PORT = 8000
+# Longest question accepted over the WebSocket.
+MAX_QUERY_CHARS = 4000
+# Each question costs model requests, so cap how fast one connection can ask.
+MAX_QUESTIONS_PER_MINUTE = 20
+MAX_FILES_PER_UPLOAD = 20
+# About 16 million characters of text; larger documents take minutes to embed.
+MAX_CHUNKS_PER_PDF = 20_000
 
 # Comma-separated list of allowed CORS origins.
 # Example: ALLOWED_ORIGINS=https://app.yourdomain.com,https://yourdomain.com

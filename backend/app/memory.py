@@ -1,9 +1,12 @@
 import asyncio
-import time
+import logging
 from collections import OrderedDict
 from typing import Dict, List
 
 from langchain_core.messages import HumanMessage
+
+
+log = logging.getLogger(__name__)
 
 
 class SessionMemory:
@@ -15,7 +18,7 @@ class SessionMemory:
         self._lock = asyncio.Lock()
 
     def add_message(self, role: str, content: str) -> None:
-        self.messages.append({"role": role, "content": content, "timestamp": str(time.time())})
+        self.messages.append({"role": role, "content": content})
 
     def get_messages(self) -> List[Dict[str, str]]:
         return [{"role": m["role"], "content": m["content"]} for m in self.messages]
@@ -25,40 +28,36 @@ class SessionMemory:
 
     async def summarize_if_needed(self, threshold: int = 14, keep_latest: int = 6) -> None:
         """Summarises old messages when history exceeds `threshold`, keeping the latest `keep_latest`."""
+        # Held for the whole summary so two runs can never drop the same turns twice.
+        # add_message() does not take the lock, so new turns still arrive meanwhile.
         async with self._lock:
             if len(self.messages) <= threshold:
                 return
-
             cut = len(self.messages) - keep_latest
             if cut <= 0:
                 return
-            to_summarize = list(self.messages[:cut])
-            existing_summary = self.summary
-
             if not self.llm:
                 self.messages = self.messages[cut:]
                 return
 
-        conv_str = "".join(
-            f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}\n"
-            for m in to_summarize
-        )
-        prompt = (
-            "Summarize the key information and questions from the following conversation history. "
-            "Keep the summary concise but capture context for future follow-up questions.\n\n"
-            f"Existing Summary (if any): {existing_summary}\n\n"
-            f"New conversation to add:\n{conv_str}\nUpdated Summary:"
-        )
-        try:
-            response = await self.llm.ainvoke([HumanMessage(content=prompt)])
-            new_summary = response.content.strip()
-        except Exception as e:
-            print(f"[Memory] Summarization error: {e}")
-            new_summary = existing_summary
+            conv_str = "".join(
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}\n"
+                for m in self.messages[:cut]
+            )
+            prompt = (
+                "Summarize the key information and questions from the following conversation history. "
+                "Keep the summary concise but capture context for future follow-up questions.\n\n"
+                f"Existing Summary (if any): {self.summary}\n\n"
+                f"New conversation to add:\n{conv_str}\nUpdated Summary:"
+            )
+            try:
+                response = await self.llm.ainvoke([HumanMessage(content=prompt)])
+            except Exception as e:
+                # Keep the turns; the next reply will try again.
+                log.warning("Summarization failed, keeping the history: %s", e)
+                return
 
-        # Re-acquire lock and slice from `cut` so messages appended during `ainvoke` are preserved.
-        async with self._lock:
-            self.summary = new_summary
+            self.summary = response.content.strip()
             self.messages = self.messages[cut:]
 
 

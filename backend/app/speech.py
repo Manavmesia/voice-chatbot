@@ -1,10 +1,14 @@
+import asyncio
+import logging
 import re
 from typing import List
 
 import edge_tts
 from app import config
 
-# ISO 639-1 code → Edge TTS neural voice. Falls back to config.TTS_VOICE for unlisted codes.
+log = logging.getLogger(__name__)
+
+# ISO 639-1 code → Edge TTS neural voice. Unlisted codes use the English voice.
 LANGUAGE_VOICE_MAP: dict[str, str] = {
     "en": "en-US-AriaNeural",
     "hi": "hi-IN-SwaraNeural",
@@ -63,12 +67,11 @@ def _strip_markdown(text: str) -> str:
 
 
 class EdgeTTS:
-    def __init__(self, voice_name: str = None, rate: str = None):
-        self.default_voice = voice_name or config.TTS_VOICE
+    def __init__(self, rate: str = None):
         self.rate = rate or config.TTS_RATE
 
     def _voice(self, language_code: str) -> str:
-        return LANGUAGE_VOICE_MAP.get((language_code or "en").lower()[:2], self.default_voice)
+        return LANGUAGE_VOICE_MAP.get((language_code or "en").lower()[:2], LANGUAGE_VOICE_MAP["en"])
 
     async def synthesize_sentence_async(self, sentence: str, language_code: str = "en") -> bytes:
         """Synthesize `sentence` to a complete MP3. Returns b'' for unspeakable input or errors."""
@@ -79,16 +82,20 @@ class EdgeTTS:
         voice = self._voice(language_code)
         try:
             communicate = edge_tts.Communicate(clean, voice, rate=self.rate)
-            chunks: list[bytes] = []
-            async for chunk in communicate.stream():
-                if chunk.get("type") == "audio":
-                    chunks.append(chunk["data"])
-            audio = b"".join(chunks)
+
+            async def collect() -> bytes:
+                chunks: list[bytes] = []
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        chunks.append(chunk["data"])
+                return b"".join(chunks)
+
+            audio = await asyncio.wait_for(collect(), timeout=config.TTS_TIMEOUT_SECONDS)
             if not audio:
-                print(f"[TTS] Empty audio for: '{clean[:60]}'")
+                log.warning("Speech service returned no audio (voice=%s)", voice)
             return audio
         except Exception as e:
-            print(f"[TTS] Synthesis error (voice={voice}): {e}")
+            log.error("Speech synthesis failed (voice=%s): %r", voice, e)
             return b""
 
 

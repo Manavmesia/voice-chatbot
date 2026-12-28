@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState, useEffect, useMemo } from 'react';
+import { useRef, useCallback, useEffect, useMemo } from 'react';
 
 type WindowWithWebkitAudio = Window & {
   webkitAudioContext?: typeof AudioContext;
@@ -23,11 +23,8 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
   useEffect(() => {
     onPlaybackCompleteRef.current = onPlaybackComplete;
   }, [onPlaybackComplete]);
-  const [isPlaying, setIsPlaying] = useState(false);
-
   const setPlayingState = useCallback((playing: boolean) => {
     isPlayingRef.current = playing;
-    setIsPlaying(playing);
   }, []);
 
   const getIsPlaying = useCallback(() => isPlayingRef.current, []);
@@ -145,9 +142,15 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
     if (count > 0) console.log(`[AudioPlayer] Stopped ${count} source(s).`);
   }, [setPlayingState]);
 
+  const analyserDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+
   const getAnalyserData = useCallback((): Uint8Array | null => {
     if (!analyserRef.current) return null;
-    const data = new Uint8Array(analyserRef.current.frequencyBinCount);
+    // Reused: this is read on every animation frame.
+    if (analyserDataRef.current?.length !== analyserRef.current.frequencyBinCount) {
+      analyserDataRef.current = new Uint8Array(analyserRef.current.frequencyBinCount);
+    }
+    const data = analyserDataRef.current;
     analyserRef.current.getByteFrequencyData(data);
     return data;
   }, []);
@@ -174,7 +177,7 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
   }, [initContext]);
 
   return useMemo(
-    () => ({ isPlaying, getIsPlaying, playChunk, stopPlayback, getAnalyserData, unlockAudio }),
-    [isPlaying, getIsPlaying, playChunk, stopPlayback, getAnalyserData, unlockAudio]
+    () => ({ getIsPlaying, playChunk, stopPlayback, getAnalyserData, unlockAudio }),
+    [getIsPlaying, playChunk, stopPlayback, getAnalyserData, unlockAudio]
   );
 }

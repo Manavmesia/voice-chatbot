@@ -1,8 +1,11 @@
 import asyncio
 import atexit
 import base64
+import logging
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -19,10 +22,11 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["GROQ_API_KEY"] = "test-key"
 
 from fastapi.testclient import TestClient  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from app import config, main  # noqa: E402
 from app.memory import MemoryManager, SessionMemory  # noqa: E402
-from app.rag import VALID_LANG_CODES, RAGEngine  # noqa: E402
+from app.rag import VALID_LANG_CODES, RAGEngine, error_message  # noqa: E402
 from app.speech import LANGUAGE_VOICE_MAP, EdgeTTS, SentenceBuffer  # noqa: E402
 
 
@@ -320,6 +324,131 @@ class TestQueryAnalysis(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reply=reply):
                 self._llm(reply)
                 self.assertEqual(await main.rag_engine.analyze_query("q?", []), expected)
+
+
+class TestSecurityAndLimits(unittest.TestCase):
+    client = TestClient(main.app)
+
+    def test_other_websites_cannot_write_or_connect(self):
+        evil = {"origin": "https://evil.example"}
+        self.assertEqual(self.client.post("/api/pdfs/reindex", headers=evil).status_code, 403)
+        upload = self.client.post(
+            "/api/pdfs/upload", headers=evil, files=[("files", ("a.pdf", b"x", "application/pdf"))]
+        )
+        self.assertEqual(upload.status_code, 403)
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/ws/chat/x", headers=evil) as ws:
+                ws.receive_json()
+
+    def test_the_app_itself_is_allowed(self):
+        for headers in (
+            {},
+            {"origin": "http://localhost:3000"},
+            {"origin": "http://127.0.0.1:3000", "host": "localhost:8000"},
+            {"origin": "http://192.168.1.5:3000", "host": "192.168.1.5:8000"},
+            {"origin": "http://app.local:3000", "host": "api:8000", "x-forwarded-host": "app.local:3000"},
+        ):
+            with self.subTest(headers=headers):
+                self.assertTrue(main.origin_allowed(headers))
+        self.assertFalse(main.origin_allowed({"origin": "null", "host": "localhost:8000"}))
+
+    def test_overlong_question_is_refused(self):
+        with self.client.websocket_connect("/ws/chat/long") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "text-query", "text": "a" * (config.MAX_QUERY_CHARS + 1), "generationId": 1})
+            self.assertIn("too long", ws.receive_json()["message"])
+
+    def test_provider_error_details_are_not_shown(self):
+        self.assertNotIn("org_secret", error_message(RuntimeError("org_secret limit")))
+
+
+class TestLimitsAndIndexSafety(unittest.TestCase):
+    client = TestClient(main.app)
+
+    def tearDown(self):
+        for item in main.rag_engine.list_pdfs():
+            main.rag_engine.delete_pdf(item["filename"])
+
+    def _add(self, name, text="The kettle holds 1.7 litres."):
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), text)
+        path = config.DOCUMENTS_DIR / name
+        path.write_bytes(doc.tobytes())
+        self.assertEqual(main.rag_engine.ingest_pdf(str(path), name)["status"], "success")
+        return path
+
+    def _chunks(self):
+        return {p["filename"]: p["chunks_count"] for p in main.rag_engine.list_pdfs()}
+
+    def test_too_many_files_are_refused(self):
+        files = [("files", (f"{i}.pdf", b"x", "application/pdf")) for i in range(config.MAX_FILES_PER_UPLOAD + 1)]
+        self.assertEqual(self.client.post("/api/pdfs/upload", files=files).status_code, 400)
+
+    def test_question_rate_is_limited_per_connection(self):
+        state = main.SessionState()
+        self.assertTrue(all(state.allow_question() for _ in range(config.MAX_QUESTIONS_PER_MINUTE)))
+        self.assertFalse(state.allow_question())
+        state.question_times[0] -= 61
+        self.assertTrue(state.allow_question())
+
+    def test_a_failed_write_keeps_the_old_index(self):
+        path = self._add("a.pdf")
+        with patch.object(type(main.rag_engine.db._collection), "upsert", side_effect=RuntimeError("disk full")):
+            self.assertEqual(main.rag_engine.ingest_pdf(str(path), "a.pdf")["status"], "error")
+        self.assertEqual(self._chunks(), {"a.pdf": 1})
+
+    def test_reindex_drops_orphans_and_keeps_documents_that_fail(self):
+        keep, gone = self._add("keep.pdf"), self._add("gone.pdf")
+        gone.unlink()
+        keep.write_bytes(b"now corrupt")
+        self.assertEqual(main.rag_engine.reindex_all()["status"], "partial_success")
+        stored = main.rag_engine.db._collection.get(include=["metadatas"])
+        self.assertEqual({m["source"] for m in stored["metadatas"]}, {"keep.pdf"})
+
+    def test_logs_do_not_contain_what_the_user_asked(self):
+        with patch.object(config, "GROQ_API_KEY", ""), self.assertLogs(level="DEBUG") as logs:
+            logging.getLogger("app").debug("marker")
+            with self.client.websocket_connect("/ws/chat/quiet") as ws:
+                ws.receive_json()
+                ws.send_json({"type": "text-query", "text": "my secret question", "generationId": 1})
+                ws.receive_json()
+        self.assertNotIn("secret", "\n".join(logs.output))
+
+
+class TestDataDirectory(unittest.TestCase):
+    def test_relative_data_dir_does_not_depend_on_the_working_directory(self):
+        code = "from app import config; print(config.DATA_DIR)"
+        with tempfile.TemporaryDirectory() as elsewhere:
+            env = {**os.environ, "DATA_DIR": "./data", "PYTHONPATH": str(config.BASE_DIR)}
+            out = subprocess.check_output([sys.executable, "-c", code], cwd=elsewhere, env=env, text=True)
+        self.assertEqual(out.strip(), str(config.BASE_DIR / "data"))
+
+
+class TestMemorySafety(unittest.IsolatedAsyncioTestCase):
+    def _memory(self, llm):
+        memory = SessionMemory("s", llm=llm)
+        for i in range(16):
+            memory.add_message("user", f"m{i}")
+        return memory
+
+    async def test_failed_summary_keeps_the_history(self):
+        class Broken:
+            async def ainvoke(self, _):
+                raise RuntimeError("rate limited")
+
+        memory = self._memory(Broken())
+        await memory.summarize_if_needed()
+        self.assertEqual(len(memory.get_messages()), 16)
+
+    async def test_two_summaries_at_once_do_not_drop_turns(self):
+        class Slow:
+            async def ainvoke(self, _):
+                await asyncio.sleep(0.02)
+                return SimpleNamespace(content="summary")
+
+        memory = self._memory(Slow())
+        await asyncio.gather(memory.summarize_if_needed(), memory.summarize_if_needed())
+        self.assertEqual([m["content"] for m in memory.get_messages()], [f"m{i}" for i in range(10, 16)])
 
 
 class TestStartupWithoutKey(unittest.TestCase):

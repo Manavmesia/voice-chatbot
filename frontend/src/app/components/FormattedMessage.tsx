@@ -277,7 +277,8 @@ function Paragraph({ content }: { content: string }) {
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 
-export function FormattedMessage({ content }: FormattedMessageProps) {
+// Memoised: otherwise every message is re-parsed on each streamed chunk.
+export const FormattedMessage = React.memo(function FormattedMessage({ content }: FormattedMessageProps) {
   const blocks = parseBlocks(content);
 
   return (
@@ -301,4 +302,4 @@ export function FormattedMessage({ content }: FormattedMessageProps) {
       })}
     </div>
   );
-}
+});
