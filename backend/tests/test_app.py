@@ -285,6 +285,24 @@ class TestAPIAndWebSocket(unittest.TestCase):
                 self.assertNotIn("ws_ok", main.memory_manager.sessions)
 
 
+class TestQueryRewrite(unittest.IsolatedAsyncioTestCase):
+    async def test_every_request_to_the_model_has_a_user_message(self):
+        """Some Groq models reject a request made of a system message only."""
+
+        class StrictLLM:
+            async def ainvoke(self, messages):
+                if not any(m.type == "human" for m in messages):
+                    raise ValueError("No user query found in messages.")
+                return SimpleNamespace(content="rewritten")
+
+        history = [{"role": "user", "content": "Tell me about the kettle."}]
+        with patch.object(main.rag_engine, "rewrite_llm", StrictLLM()):
+            for past in ([], history):
+                with self.subTest(history=len(past)):
+                    result = await main.rag_engine.rewrite_query_for_retrieval("its warranty?", past)
+                    self.assertEqual(result, "rewritten")
+
+
 class TestStartupWithoutKey(unittest.TestCase):
     def test_app_can_start_so_it_can_report_the_missing_key(self):
         with patch.dict(os.environ), patch.object(config, "GROQ_API_KEY", ""):

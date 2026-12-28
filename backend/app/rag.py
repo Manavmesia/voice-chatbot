@@ -245,7 +245,7 @@ class RAGEngine:
                 f"History:\n{history_text}\n\nFollow-up: {question}"
             )
         try:
-            response = await self.rewrite_llm.ainvoke([SystemMessage(content=prompt)])
+            response = await self.rewrite_llm.ainvoke([HumanMessage(content=prompt)])
             rewritten = response.content.strip()
             print(f"[QueryRewrite] '{question[:60]}' -> '{rewritten[:80]}'")
             return rewritten or question
