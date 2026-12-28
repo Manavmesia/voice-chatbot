@@ -175,83 +175,59 @@ class RAGEngine:
             return self.db.similarity_search(english_query, k=k)
 
     # ------------------------------------------------------------------
-    # Language detection
+    # Language detection and query rewriting
     # ------------------------------------------------------------------
 
-    async def detect_language(self, question: str) -> Tuple[str, str]:
+    async def analyze_query(
+        self, question: str, history: List[Dict[str, str]], summary: str = ""
+    ) -> Tuple[str, str, str]:
         """
-        Detect the language of `question`.
-        Returns (language_name, iso_code), e.g. ("Hindi", "hi").
-        Falls back to ("English", "en") on failure or unrecognised output.
+        Identify the question's language and turn it into a standalone English
+        search query, in a single model request (Groq limits requests per day).
+        Returns (language_name, iso_code, english_query), falling back to
+        ("English", "en", question) for whatever cannot be read from the reply.
         """
         system = (
-            "You are a language identification system. "
-            "Reply with EXACTLY this format and nothing else: LanguageName|xx "
-            "where xx is the ISO 639-1 two-letter code."
-        )
-        examples = (
+            "You prepare a user's question for document search. "
+            "Reply with exactly two lines and nothing else.\n"
+            "Line 1: LanguageName|xx — the language of the NEW QUESTION and its ISO 639-1 code. "
+            "Judge the NEW QUESTION alone, never the history. "
+            "A language written in Latin letters is still that language.\n"
+            "Line 2: the NEW QUESTION as a standalone English question, "
+            "with references such as 'it' or 'that' resolved from the history.\n\n"
             "Examples:\n"
-            "Input: What is a list? -> English|en\n"
-            "Input: Python mein list kya hai? -> Hindi|hi\n"
-            "Input: Python ma list shu che? -> Gujarati|gu\n"
-            "Input: Was ist eine Liste? -> German|de\n"
+            "Python mein list kya hai? -> Hindi|hi then What is a list in Python?\n"
+            "Python ma list shu che? -> Gujarati|gu then What is a list in Python?\n"
+            "Was ist eine Liste? -> German|de then What is a list?"
         )
-        try:
-            response = await self.rewrite_llm.ainvoke([
-                SystemMessage(content=system),
-                HumanMessage(content=f"{examples}\nInput: {question}"),
-            ])
-            raw = response.content.strip().strip("`\"' \n").splitlines()[0]
-            if "|" in raw:
-                name, code = raw.split("|", 1)
-                code = code.strip().lower()[:2]
-                if code in VALID_LANG_CODES and name.strip():
-                    print(f"[LangDetect] '{question[:60]}' -> {name.strip()} ({code})")
-                    return name.strip(), code
-            print(f"[LangDetect] Unexpected response '{raw}' — falling back to English.")
-        except Exception as e:
-            print(f"[LangDetect] Error: {e} — falling back to English.")
-        return "English", "en"
-
-    # ------------------------------------------------------------------
-    # Query rewriting for retrieval
-    # ------------------------------------------------------------------
-
-    async def rewrite_query_for_retrieval(
-        self, question: str, history: List[Dict[str, str]], summary: str = ""
-    ) -> str:
-        """
-        Produce a standalone English query for vector search.
-        Resolves conversation coreferences and translates to English if needed.
-        """
-        if not history and not summary:
-            prompt = (
-                "Translate and rephrase the following question into clear, natural English. "
-                "If already in English, return as-is. Return ONLY the English question.\n\n"
-                f"Question: {question}"
-            )
-        else:
-            summary_block = f"Summary of earlier turns:\n{summary}\n\n" if summary else ""
-            history_text = "\n".join(
+        context = f"Summary of earlier turns:\n{summary}\n\n" if summary else ""
+        if history:
+            turns = "\n".join(
                 f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
                 for m in history[-6:]
             )
-            prompt = (
-                "Given a conversation history and a follow-up question:\n"
-                "1. Resolve references to earlier turns (e.g. 'it', 'that').\n"
-                "2. Translate to clear English if not already.\n"
-                "Return ONLY the final standalone English question.\n\n"
-                f"{summary_block}"
-                f"History:\n{history_text}\n\nFollow-up: {question}"
-            )
+            context += f"History:\n{turns}\n\n"
+
+        name, code, query = "English", "en", question
         try:
-            response = await self.rewrite_llm.ainvoke([HumanMessage(content=prompt)])
-            rewritten = response.content.strip()
-            print(f"[QueryRewrite] '{question[:60]}' -> '{rewritten[:80]}'")
-            return rewritten or question
+            # Some models reject a request that has no user message.
+            response = await self.rewrite_llm.ainvoke([
+                SystemMessage(content=system),
+                HumanMessage(content=f"{context}NEW QUESTION: {question}"),
+            ])
+            lines = [l.strip().strip("`\"'") for l in response.content.splitlines()]
+            lines = [l for l in lines if l]
+            if lines and "|" in lines[0]:
+                found_name, found_code = lines.pop(0).split("|", 1)
+                found_code = found_code.strip().lower()[:2]
+                if found_code in VALID_LANG_CODES and found_name.strip():
+                    name, code = found_name.strip(), found_code
+            if lines:
+                query = " ".join(lines)
+            print(f"[QueryAnalysis] '{question[:60]}' -> {code}, '{query[:80]}'")
         except Exception as e:
-            print(f"[QueryRewrite] Error: {e} — using original question.")
-            return question
+            print(f"[QueryAnalysis] Error: {e} — using the original question.")
+        return name, code, query
 
     # ------------------------------------------------------------------
     # Main streaming pipeline
@@ -277,10 +253,8 @@ class RAGEngine:
             yield {"type": "error", "message": " ".join(config_errors)}
             return
 
-        lang_name, lang_code = await self.detect_language(question)
+        lang_name, lang_code, english_query = await self.analyze_query(question, history, summary=summary)
         yield {"type": "language", "language_name": lang_name, "language_code": lang_code}
-
-        english_query = await self.rewrite_query_for_retrieval(question, history, summary=summary)
 
         docs = []
         try:

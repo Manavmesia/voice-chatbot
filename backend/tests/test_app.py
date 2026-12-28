@@ -285,22 +285,41 @@ class TestAPIAndWebSocket(unittest.TestCase):
                 self.assertNotIn("ws_ok", main.memory_manager.sessions)
 
 
-class TestQueryRewrite(unittest.IsolatedAsyncioTestCase):
-    async def test_every_request_to_the_model_has_a_user_message(self):
-        """Some Groq models reject a request made of a system message only."""
+class TestQueryAnalysis(unittest.IsolatedAsyncioTestCase):
+    def _llm(self, reply):
+        calls = []
 
         class StrictLLM:
             async def ainvoke(self, messages):
+                calls.append(messages)
+                # Some Groq models reject a request made of a system message only.
                 if not any(m.type == "human" for m in messages):
                     raise ValueError("No user query found in messages.")
-                return SimpleNamespace(content="rewritten")
+                return SimpleNamespace(content=reply)
 
+        patcher = patch.object(main.rag_engine, "rewrite_llm", StrictLLM())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    async def test_language_and_query_come_from_one_request(self):
+        calls = self._llm("Hindi|hi\nWhat is the kettle's warranty?")
         history = [{"role": "user", "content": "Tell me about the kettle."}]
-        with patch.object(main.rag_engine, "rewrite_llm", StrictLLM()):
-            for past in ([], history):
-                with self.subTest(history=len(past)):
-                    result = await main.rag_engine.rewrite_query_for_retrieval("its warranty?", past)
-                    self.assertEqual(result, "rewritten")
+        result = await main.rag_engine.analyze_query("uski warranty?", history)
+        self.assertEqual(result, ("Hindi", "hi", "What is the kettle's warranty?"))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Tell me about the kettle.", calls[0][-1].content)
+
+    async def test_unreadable_replies_fall_back_safely(self):
+        for reply, expected in (
+            ("", ("English", "en", "q?")),
+            ("Klingon|zz\nA question?", ("English", "en", "A question?")),
+            ("A question?", ("English", "en", "A question?")),
+            ("German|de", ("German", "de", "q?")),
+        ):
+            with self.subTest(reply=reply):
+                self._llm(reply)
+                self.assertEqual(await main.rag_engine.analyze_query("q?", []), expected)
 
 
 class TestStartupWithoutKey(unittest.TestCase):

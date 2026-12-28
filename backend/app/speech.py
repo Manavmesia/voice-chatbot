@@ -6,7 +6,7 @@ from app import config
 
 # ISO 639-1 code → Edge TTS neural voice. Falls back to config.TTS_VOICE for unlisted codes.
 LANGUAGE_VOICE_MAP: dict[str, str] = {
-    "en": "en-US-EmmaMultilingualNeural",
+    "en": "en-US-AriaNeural",
     "hi": "hi-IN-SwaraNeural",
     "gu": "gu-IN-DhwaniNeural",
     "mr": "mr-IN-AarohiNeural",
