@@ -26,17 +26,40 @@ LANGUAGE_VOICE_MAP: dict[str, str] = {
     "ja": "ja-JP-NanamiNeural",
     "ko": "ko-KR-SunHiNeural",
     "ru": "ru-RU-SvetlanaNeural",
+    "nl": "nl-NL-ColetteNeural",
+    "tr": "tr-TR-EmelNeural",
+    "pl": "pl-PL-ZofiaNeural",
+    "sv": "sv-SE-SofieNeural",
+    "da": "da-DK-ChristelNeural",
+    "fi": "fi-FI-NooraNeural",
+    "no": "nb-NO-PernilleNeural",
+    "cs": "cs-CZ-VlastaNeural",
+    "sk": "sk-SK-ViktoriaNeural",
+    "ro": "ro-RO-AlinaNeural",
+    "hu": "hu-HU-NoemiNeural",
+    "uk": "uk-UA-PolinaNeural",
+    "vi": "vi-VN-HoaiMyNeural",
+    "th": "th-TH-PremwadeeNeural",
+    "id": "id-ID-GadisNeural",
+    "ms": "ms-MY-YasminNeural",
 }
 
 # Minimum cleaned length to bother sending to TTS (avoids API calls for stray punctuation).
-_MIN_TTS_LEN = 4
+_MIN_TTS_LEN = 2
 
-# Strips fenced code blocks first, then markdown symbols that should not be spoken aloud.
+# Strips fenced code blocks first, then markdown links/symbols that should not be spoken aloud.
 _CODE_BLOCK_STRIP = re.compile(r'```[\s\S]*?```|```[\s\S]*$')
+_MD_LINK_STRIP = re.compile(r'\[([^\]]+)\]\([^)]*\)')
 _MD_STRIP = re.compile(
-    r'\*{1,3}|`{1,3}|#{1,6}\s?|^\s*[-•*]\s|^\s*\d+\.\s|\[[^\]]*\]',
+    r'\*{1,3}|`{1,3}|#{1,6}\s?|^\s*[-•*]\s|^\s*\d+\.\s',
     re.MULTILINE,
 )
+
+
+def _strip_markdown(text: str) -> str:
+    without_links = _MD_LINK_STRIP.sub(r'\1', text)
+    clean = _MD_STRIP.sub("", without_links)
+    return re.sub(r'\s+', ' ', clean).strip()
 
 
 class EdgeTTS:
@@ -48,18 +71,19 @@ class EdgeTTS:
         return LANGUAGE_VOICE_MAP.get((language_code or "en").lower()[:2], self.default_voice)
 
     async def synthesize_sentence_async(self, sentence: str, language_code: str = "en") -> bytes:
-        """Synthesize `sentence` to MP3 bytes. Returns b'' for unspeakable input or errors."""
+        """Synthesize `sentence` to a complete MP3. Returns b'' for unspeakable input or errors."""
         without_code = _CODE_BLOCK_STRIP.sub("", sentence)
-        clean = re.sub(r'\s+', ' ', _MD_STRIP.sub("", without_code)).strip()
+        clean = _strip_markdown(without_code)
         if not clean or len(clean) < _MIN_TTS_LEN or not any(ch.isalnum() for ch in clean):
             return b""
         voice = self._voice(language_code)
         try:
             communicate = edge_tts.Communicate(clean, voice, rate=self.rate)
-            audio = b""
+            chunks: list[bytes] = []
             async for chunk in communicate.stream():
                 if chunk.get("type") == "audio":
-                    audio += chunk["data"]
+                    chunks.append(chunk["data"])
+            audio = b"".join(chunks)
             if not audio:
                 print(f"[TTS] Empty audio for: '{clean[:60]}'")
             return audio
@@ -75,13 +99,14 @@ class SentenceBuffer:
     Boundaries: . ? ! and multilingual sentence terminators (। 。 ？ ！).
     Newlines are intentionally excluded — they appear constantly in markdown
     and produce tiny unspeakable fragments.
-    Code fences (``` ... ```) are silently discarded.
-    Segments shorter than MIN_WORDS or without alphanumeric content are discarded.
+    Code fences (``` ... ```) are silently discarded, while speakable text
+    preceding a code fence is flushed before entering the code block.
+    Segments without alphanumeric content or shorter than MIN_CHARS are discarded.
     """
 
     ENDINGS = {".", "?", "!", "।", "。", "？", "！"}
     ABBREVS = {"mr", "dr", "ms", "mrs", "prof", "sr", "jr", "vs", "eg", "ie", "st", "etc", "fig", "no"}
-    MIN_WORDS = 3
+    MIN_CHARS = 2
 
     def __init__(self):
         self.buffer = ""
@@ -106,10 +131,17 @@ class SentenceBuffer:
             fence = self.buffer.find("```")
             if fence != -1:
                 if not self._in_code:
-                    # Recurse on text before the fence, then enter code block.
-                    saved, self.buffer = self.buffer, self.buffer[:fence]
+                    # Extract complete sentences before the fence, then flush any
+                    # remaining preamble (e.g. "Here is an example:") before entering code.
+                    before = self.buffer[:fence]
+                    after = self.buffer[fence + 3:]
+                    self.buffer = before
                     sentences.extend(self._extract())
-                    self.buffer = saved[fence + 3:]
+                    if self.buffer:
+                        preamble = self._clean(self.buffer)
+                        if self._is_speakable(preamble):
+                            sentences.append(preamble)
+                    self.buffer = after
                     self._in_code = True
                 else:
                     self.buffer = self.buffer[fence + 3:]
@@ -131,11 +163,18 @@ class SentenceBuffer:
             if ch not in self.ENDINGS:
                 continue
             if ch == ".":
+                # A dot at the end of the streamed text may be "3." of "3.11" or
+                # "e." of "e.g." — wait for more text; flush() handles the last one.
+                if i == len(text) - 1:
+                    return -1
                 # Part of an ellipsis (.. or ...) — skip every dot in the run.
                 if (i > 0 and text[i - 1] == ".") or (i + 1 < len(text) and text[i + 1] == "."):
                     continue
                 # Decimal, version number, dotted identifier, or domain (e.g. 3.11, app.py, e.g.)
                 if 0 < i < len(text) - 1 and text[i - 1].isalnum() and text[i + 1].isalnum():
+                    continue
+                # Numbered list marker at start of line (e.g. "1. First item")
+                if re.search(r'(?:^|\n)\s*\d+$', text[:i]):
                     continue
                 # Abbreviation check using a whole-word boundary (supports e.g. / i.e. / Dr.)
                 word_match = re.search(r'([A-Za-z]+(?:\.[A-Za-z]+)*)$', text[:i])
@@ -146,14 +185,12 @@ class SentenceBuffer:
 
     @classmethod
     def _is_speakable(cls, clean: str) -> bool:
-        if not clean or not any(ch.isalnum() for ch in clean):
+        if not clean or len(clean) < cls.MIN_CHARS or not any(ch.isalnum() for ch in clean):
             return False
-        # CJK / unspaced scripts may have no spaces; allow >= 6 alphanumeric chars there.
-        if len(clean.split()) >= cls.MIN_WORDS:
-            return True
-        return " " not in clean and len(clean) >= 6
+        if re.fullmatch(r'\d+\.?', clean):
+            return False
+        return True
 
     @staticmethod
     def _clean(text: str) -> str:
-        clean = _MD_STRIP.sub("", text)
-        return re.sub(r'\s+', ' ', clean).strip()
+        return _strip_markdown(text)

@@ -150,3 +150,17 @@ See [`frontend/.env.example`](frontend/.env.example) for all options.
 ├── .gitignore
 └── README.md
 ```
+
+## Running the tests
+
+Neither suite needs an API key or a microphone.
+
+```bash
+# Backend (needs the embedding model downloaded once, by running the app)
+cd backend && ./venv/bin/python -m unittest discover -s tests
+
+# Frontend: browser tests with a fake server and fake speech recognition
+cd frontend
+npx playwright install chromium   # first time only
+npm test
+```

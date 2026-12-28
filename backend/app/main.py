@@ -118,7 +118,7 @@ async def upload_pdfs(files: List[UploadFile] = File(...)):
         backup = file_path.read_bytes() if file_path.exists() else None
         try:
             file_path.write_bytes(content)
-            res = rag_engine.ingest_pdf(str(file_path), safe_name)
+            res = await asyncio.to_thread(rag_engine.ingest_pdf, str(file_path), safe_name)
             if res.get("status") == "success":
                 ingested.append({
                     "filename": safe_name,
@@ -144,21 +144,21 @@ async def upload_pdfs(files: List[UploadFile] = File(...)):
 
 @app.get("/api/pdfs/list")
 async def list_pdfs():
-    return rag_engine.list_pdfs()
+    return await asyncio.to_thread(rag_engine.list_pdfs)
 
 
 @app.delete("/api/pdfs/delete/{filename}")
 async def delete_pdf(filename: str):
     if not rag_engine._is_safe_filename(filename):
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    if not rag_engine.delete_pdf(filename):
+    if not await asyncio.to_thread(rag_engine.delete_pdf, filename):
         raise HTTPException(status_code=404, detail="File not found.")
     return {"status": "success", "message": f"Successfully deleted {filename}"}
 
 
 @app.post("/api/pdfs/reindex")
 async def reindex_pdfs():
-    return rag_engine.reindex_all()
+    return await asyncio.to_thread(rag_engine.reindex_all)
 
 
 # ---------------------------------------------------------------------------
@@ -201,8 +201,13 @@ async def tts_worker(
     language_code: str,
 ):
     """
-    Synthesises sentences from the queue and streams MP3 audio chunks.
-    Exits cleanly on the _TTS_DONE sentinel or via asyncio.CancelledError on interruption.
+    Synthesises sentences from the queue and sends complete MP3 audio chunks.
+
+    Each audio-chunk message contains a full decodable MP3 (partial frames
+    cause Web Audio API EncodingError, so we never send raw streaming frames).
+
+    Performance: sentence N+1 is synthesised concurrently while sentence N is
+    in flight to the client, hiding the Edge TTS round-trip behind network I/O.
     """
     print(f"[TTS:{gen_id}] Worker started — lang={language_code}")
     spoken = 0
@@ -210,46 +215,54 @@ async def tts_worker(
     def active() -> bool:
         return state.is_ai_speaking and state.active_generation_id == gen_id
 
+    async def synthesize(sentence: str) -> bytes:
+        return await edge_tts.synthesize_sentence_async(sentence, language_code=language_code)
+
+    # The next queue item, already taken off the queue, with its synthesis
+    # running so it overlaps the send of the current sentence. Items are held
+    # here and never re-queued, which would change the spoken order.
+    upcoming: tuple[Any, asyncio.Task[bytes] | None] | None = None
+
     try:
         while True:
-            item = await queue.get()
-            try:
-                if item is _TTS_DONE:
-                    print(f"[TTS:{gen_id}] Done — {spoken} sentence(s) spoken.")
-                    break
-                if not active():
-                    print(f"[TTS:{gen_id}] Superseded — dropping sentence.")
-                    break
+            if upcoming is not None:
+                (item, task), upcoming = upcoming, None
+            else:
+                item, task = await queue.get(), None
 
-                audio = await edge_tts.synthesize_sentence_async(item, language_code=language_code)
-
-                if not active():
-                    print(f"[TTS:{gen_id}] Superseded after synthesis — discarding audio.")
-                    break
-                if audio:
-                    await websocket.send_json({
-                        "type": "audio-chunk",
-                        "audio": base64.b64encode(audio).decode(),
-                        "text": item,
-                        "generationId": gen_id,
-                    })
-                    spoken += 1
-                    print(f"[TTS:{gen_id}] Audio sent ({len(audio):,} bytes).")
-                else:
-                    print(f"[TTS:{gen_id}] Empty audio for: '{item[:50]}'")
-            finally:
-                queue.task_done()
-
-    except asyncio.CancelledError:
-        # Drain the queue so queue.join() in the pipeline doesn't hang.
-        while not queue.empty():
-            try:
-                queue.get_nowait()
-                queue.task_done()
-            except asyncio.QueueEmpty:
+            if item is _TTS_DONE:
+                print(f"[TTS:{gen_id}] Sentinel — done.")
                 break
-        print(f"[TTS:{gen_id}] Cancelled after {spoken} sentence(s).")
-        raise
+
+            if not active():
+                print(f"[TTS:{gen_id}] Superseded — stopping.")
+                break
+
+            audio = await task if task else b""
+            if not audio and active():
+                # First sentence, or the prefetch returned nothing: synthesise now.
+                audio = await synthesize(item)
+
+            if not queue.empty():
+                nxt = queue.get_nowait()
+                upcoming = (nxt, None if nxt is _TTS_DONE else asyncio.create_task(synthesize(nxt)))
+
+            if audio and active():
+                await websocket.send_json({
+                    "type": "audio-chunk",
+                    "audio": base64.b64encode(audio).decode(),
+                    "generationId": gen_id,
+                })
+                spoken += 1
+                print(f"[TTS:{gen_id}] Sent #{spoken} ({len(audio):,} B): '{item[:50]}'")
+            elif not audio:
+                print(f"[TTS:{gen_id}] Empty audio: '{item[:50]}'")
+
+        print(f"[TTS:{gen_id}] Done — {spoken} sentence(s) spoken.")
+
+    finally:
+        if upcoming and upcoming[1] and not upcoming[1].done():
+            upcoming[1].cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +290,7 @@ async def run_response_pipeline(
     queue: asyncio.Queue = asyncio.Queue()
     session = memory_manager.get_session(session_id)
     history = session.get_messages()
-    session.add_message("user", text)
+    summary = session.get_summary()
 
     full_response = ""
     buf = SentenceBuffer()
@@ -285,8 +298,20 @@ async def run_response_pipeline(
     tts_task: asyncio.Task | None = None
     tts_started = False
 
+    remembered = False
+
     def active() -> bool:
         return state.is_ai_speaking and state.active_generation_id == gen_id
+
+    def remember() -> None:
+        """Save the turn once, including an interrupted one, so follow-ups keep context."""
+        nonlocal remembered
+        if remembered:
+            return
+        remembered = True
+        session.add_message("user", text)
+        if full_response.strip():
+            session.add_message("assistant", full_response)
 
     def start_tts(lc: str) -> None:
         nonlocal tts_task, tts_started
@@ -296,7 +321,7 @@ async def run_response_pipeline(
         print(f"[Pipeline:{gen_id}] TTS worker started (lang={lc}).")
 
     try:
-        async for event in rag_engine.stream_query(text, history):
+        async for event in rag_engine.stream_query(text, history, summary=summary):
             if not active():
                 print(f"[Pipeline:{gen_id}] Superseded mid-stream.")
                 break
@@ -331,32 +356,49 @@ async def run_response_pipeline(
                     tts_task.cancel()
                 return
 
-        if active():
-            for sentence in buf.flush():
-                print(f"[Pipeline:{gen_id}] Queued (flush): '{sentence[:60]}'")
-                await queue.put(sentence)
+        if not active():
+            remember()
+            return
 
-        if tts_started and active():
+        if not full_response.strip():
+            await websocket.send_json({
+                "type": "error",
+                "message": "The model returned an empty response. Please try again.",
+                "generationId": gen_id,
+            })
+            return
+
+        for sentence in buf.flush():
+            print(f"[Pipeline:{gen_id}] Queued (flush): '{sentence[:60]}'")
+            await queue.put(sentence)
+
+        if tts_task:
             await queue.put(_TTS_DONE)
             print(f"[Pipeline:{gen_id}] Sentinel queued.")
+            # Await the worker itself, so a worker that fails cannot hang the pipeline.
+            await tts_task
 
-        if tts_started and tts_task:
-            await queue.join()
-            print(f"[Pipeline:{gen_id}] TTS queue drained.")
-
-        if active() and full_response.strip():
-            session.add_message("assistant", full_response)
-            asyncio.create_task(session.summarize_if_needed())
+        remember()
+        if active():
+            sum_task = asyncio.create_task(session.summarize_if_needed())
+            sum_task.add_done_callback(
+                lambda t: print(f"[Memory] Summarization task failed: {t.exception()}") if not t.cancelled() and t.exception() else None
+            )
             await websocket.send_json({"type": "response-complete", "generationId": gen_id})
             print(f"[Pipeline:{gen_id}] Complete — {len(full_response)} chars.")
 
     except asyncio.CancelledError:
         print(f"[Pipeline:{gen_id}] Cancelled.")
+        remember()
         raise
     except Exception as e:
         print(f"[Pipeline:{gen_id}] Error: {e}")
         try:
-            await websocket.send_json({"type": "error", "message": f"An error occurred: {str(e)}"})
+            await websocket.send_json({
+                "type": "error",
+                "message": f"An error occurred: {str(e)}",
+                "generationId": gen_id,
+            })
         except Exception:
             pass
     finally:

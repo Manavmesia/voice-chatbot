@@ -3,10 +3,36 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { FormattedMessage } from './components/FormattedMessage';
+import { isStopCommand, stripEcho, userSpeech } from './echo';
 
-const API_BASE = '';  // Same-origin via Next.js proxy — see next.config.ts
-// WebSocket connects directly from the browser; configurable via NEXT_PUBLIC_WS_BASE.
+const API_BASE = '';
 const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE ?? 'ws://localhost:8000';
+
+// ---------------------------------------------------------------------------
+// Debug logger — shows a live event log in the UI so we can see exactly what
+// the speech recognition and TTS state machine is doing without opening DevTools.
+// ---------------------------------------------------------------------------
+const MAX_LOG = 40;
+// How long after playback the mic may still be hearing the end of it.
+const ECHO_TAIL_MS = 1500;
+type LogEntry = { t: string; msg: string };
+let _logListeners: Array<(e: LogEntry) => void> = [];
+function dbg(msg: string) {
+  const now = new Date();
+  const t = `${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}.${String(now.getMilliseconds()).padStart(3,'0')}`;
+  console.log(`[DBG ${t}] ${msg}`);
+  const entry = { t, msg };
+  _logListeners.forEach(fn => fn(entry));
+}
+function useDebugLog() {
+  const [log, setLog] = useState<LogEntry[]>([]);
+  useEffect(() => {
+    const fn = (e: LogEntry) => setLog(prev => [e, ...prev].slice(0, MAX_LOG));
+    _logListeners.push(fn);
+    return () => { _logListeners = _logListeners.filter(x => x !== fn); };
+  }, []);
+  return log;
+}
 
 interface SpeechRecognitionResultItem {
   transcript: string;
@@ -49,6 +75,7 @@ interface PDFFile {
   filename: string;
   size_bytes: number;
   chunks_count: number;
+  status?: 'indexed' | 'not_indexed';
 }
 
 interface Message {
@@ -59,6 +86,7 @@ interface Message {
 }
 
 export default function Home() {
+  const debugLog = useDebugLog();
   const [pdfs, setPdfs] = useState<PDFFile[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [partialTranscript, setPartialTranscript] = useState<string>('');
@@ -69,6 +97,9 @@ export default function Home() {
   const [isReindexing, setIsReindexing] = useState<boolean>(false);
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [detectedLanguage, setDetectedLanguage] = useState<string>('');
+  const [speechLang, setSpeechLang] = useState<string>('en-US');
+
+  const [connectionError, setConnectionError] = useState<string>('');
   
   // Manual text query state
   const [textInput, setTextInput] = useState<string>('');
@@ -81,18 +112,36 @@ export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationRef = useRef<number | null>(null);
   const generationIdRef = useRef<number>(0);
-  const assistantStatusRef = useRef<string>('idle');
+  const assistantStatusRef = useRef<'idle' | 'listening' | 'thinking' | 'speaking'>('idle');
   const isResponseStreamingRef = useRef<boolean>(false);
   const connectionStatusRef = useRef<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const isRecordingRef = useRef<boolean>(false);
+  const speechLangRef = useRef<string>('en-US');
+  // Text of the latest reply, used to recognise the assistant's own voice.
+  const replyRef = useRef<string>('');
+  const playbackEndedAtRef = useRef<number>(0);
+  // True from the moment speech cuts off a reply until that phrase is final.
+  const bargingInRef = useRef<boolean>(false);
+
+  const disconnectSessionRef = useRef<() => void>(() => {});
   
-  // Keep refs updated to avoid callback recreation
-  useEffect(() => {
-    assistantStatusRef.current = assistantStatus;
-  }, [assistantStatus]);
+  const updateAssistantStatus = useCallback((status: 'idle' | 'listening' | 'thinking' | 'speaking') => {
+    assistantStatusRef.current = status;
+    setAssistantStatus(status);
+  }, []);
+
+  const updateConnectionStatus = useCallback((status: 'disconnected' | 'connecting' | 'connected') => {
+    connectionStatusRef.current = status;
+    setConnectionStatus(status);
+  }, []);
 
   useEffect(() => {
-    connectionStatusRef.current = connectionStatus;
-  }, [connectionStatus]);
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  useEffect(() => {
+    speechLangRef.current = speechLang;
+  }, [speechLang]);
 
   // Fetch PDFs from the backend
   const fetchPDFs = useCallback(async () => {
@@ -107,16 +156,9 @@ export default function Home() {
     }
   }, []);
   
-  // Playback Hook
-  const audioPlayer = useAudioPlayer(() => {
-    if (
-      connectionStatusRef.current === 'connected' &&
-      !isResponseStreamingRef.current &&
-      assistantStatusRef.current === 'speaking'
-    ) {
-      setAssistantStatus('idle');
-    }
-  });
+  // Playback Hook — called when all queued audio has finished playing.
+  const playbackCompleteRef = useRef<() => void>(() => {});
+  const audioPlayer = useAudioPlayer(() => playbackCompleteRef.current());
   
   // Generate session ID on client mount and load PDFs
   useEffect(() => {
@@ -177,8 +219,8 @@ export default function Home() {
           alert(`Some files failed to upload:\n${details}`);
         }
       } else {
-        const errData = await res.json();
-        alert(`Upload failed: ${errData.detail || 'Unknown error'}`);
+        const errData = await res.json().catch(() => ({}));
+        alert(`Upload failed (${res.status}): ${errData.detail || res.statusText || 'Unknown error'}`);
       }
     } catch (err) {
       console.error('Error uploading files:', err);
@@ -226,9 +268,13 @@ export default function Home() {
       });
       if (res.ok) {
         await fetchPDFs();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        alert(`Delete failed: ${errData.detail || res.statusText || 'Unknown error'}`);
       }
     } catch (err) {
       console.error('Error deleting PDF:', err);
+      alert('Network error occurred while deleting PDF.');
     }
   };
   
@@ -258,43 +304,81 @@ export default function Home() {
     }
   };
   
-  // Stop Speech Recognition
+  // ---------------------------------------------------------------------------
+  // Speech Recognition
+  //
+  // The mic stays open for the whole session, including while the assistant
+  // talks, so the user can interrupt just by speaking. See echo.ts for how the
+  // assistant's own voice is ignored.
+  // ---------------------------------------------------------------------------
   const stopSpeechRecognition = useCallback(() => {
+    dbg('stopSpeechRecognition');
     if (recognitionRef.current) {
-      recognitionRef.current.onend = null; // Clear auto-restart
-      recognitionRef.current.stop();
+      recognitionRef.current.onend = null;
+      try { recognitionRef.current.stop(); } catch { /* already stopped */ }
       recognitionRef.current = null;
     }
     setIsRecording(false);
   }, []);
 
-  // Cleanup Session State
   const cleanupSessionState = useCallback(() => {
     isResponseStreamingRef.current = false;
-    setConnectionStatus('disconnected');
-    setAssistantStatus('idle');
+    bargingInRef.current = false;
+    replyRef.current = '';
+    updateConnectionStatus('disconnected');
+    updateAssistantStatus('idle');
     setPartialTranscript('');
+    setDetectedLanguage('');
     stopSpeechRecognition();
     audioPlayer.stopPlayback();
-  }, [stopSpeechRecognition, audioPlayer]);
+  }, [stopSpeechRecognition, audioPlayer, updateConnectionStatus, updateAssistantStatus]);
 
-  // Disconnect Session
   const disconnectSession = useCallback(() => {
     if (wsRef.current) {
-      wsRef.current.close();
+      const ws = wsRef.current;
       wsRef.current = null;
+      ws.onopen = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onmessage = null;
+      ws.close();
     }
     cleanupSessionState();
   }, [cleanupSessionState]);
 
   useEffect(() => {
-    return () => {
-      disconnectSession();
-    };
+    disconnectSessionRef.current = disconnectSession;
   }, [disconnectSession]);
 
-  // Browser Speech Recognition controllers
+  useEffect(() => {
+    return () => { disconnectSessionRef.current(); };
+  }, []);
+
+  const startSpeechRecognitionRef = useRef<() => void>(() => {});
+
+  // Cut off the current reply: silence it, cancel it on the server, and ignore
+  // anything of it still in flight.
+  const interruptResponse = useCallback(() => {
+    dbg('interruptResponse');
+    isResponseStreamingRef.current = false;
+    if (audioPlayer.getIsPlaying()) playbackEndedAtRef.current = Date.now();
+    audioPlayer.stopPlayback();
+    generationIdRef.current += 1;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'interrupt' }));
+    }
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.role === 'assistant') {
+        return [...prev.slice(0, -1), { ...last, isInterrupted: true }];
+      }
+      return prev;
+    });
+    updateAssistantStatus('listening');
+  }, [audioPlayer, updateAssistantStatus]);
+
   const startSpeechRecognition = useCallback(() => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     const win = window as WindowWithSpeech;
     const SpeechRecognition = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -302,20 +386,29 @@ export default function Home() {
       return;
     }
 
+    // Tear down any stale instance cleanly.
+    if (recognitionRef.current) {
+      recognitionRef.current.onend = null;
+      try { recognitionRef.current.stop(); } catch { /* already stopped */ }
+      recognitionRef.current = null;
+    }
+
     const rec = new SpeechRecognition();
     rec.continuous = true;
     rec.interimResults = true;
-    rec.lang = 'en-US';
+    rec.lang = speechLangRef.current;
 
     rec.onstart = () => {
+      dbg('STT onstart');
       setIsRecording(true);
-      setAssistantStatus('listening');
+      if (assistantStatusRef.current === 'idle') {
+        updateAssistantStatus('listening');
+      }
     };
 
     rec.onresult = (event: SpeechRecognitionEventLike) => {
       let interim = '';
       let final = '';
-
       for (let i = event.resultIndex; i < event.results.length; ++i) {
         if (event.results[i].isFinal) {
           final += event.results[i][0].transcript;
@@ -323,109 +416,113 @@ export default function Home() {
           interim += event.results[i][0].transcript;
         }
       }
+      dbg(`STT onresult interim="${interim.trim()}" final="${final.trim()}"`);
 
-      // --- BARGE-IN INTERRUPTION HANDLING ---
-      // Stop local audio and notify the server. Do NOT increment generationIdRef
-      // here — the increment happens exactly once when the new text-query is sent,
-      // preventing a double-increment that would make the backend's response ID
-      // mismatch the frontend's active ID.
-      if ((interim.trim() || final.trim()) && (audioPlayer.isPlaying || assistantStatusRef.current === 'speaking' || isResponseStreamingRef.current)) {
-        console.log('[Barge-in] Interrupting active TTS.');
-        isResponseStreamingRef.current = false;
-        audioPlayer.stopPlayback();
-        setAssistantStatus('listening');
-
-        // Notify backend to cancel its active generation.
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: 'interrupt' }));
-        }
-
-        // Mark the current assistant message as interrupted in the transcript.
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last && last.role === 'assistant') {
-            return [...prev.slice(0, -1), { ...last, isInterrupted: true }];
-          }
-          return prev;
-        });
+      const busy = isResponseStreamingRef.current || audioPlayer.getIsPlaying();
+      const echoPossible = busy || Date.now() - playbackEndedAtRef.current < ECHO_TAIL_MS;
+      const clean = (heard: string) => {
+        if (!heard) return '';
+        // Already known to be the user: only trim echo off the front.
+        if (bargingInRef.current) return stripEcho(heard, replyRef.current);
+        return echoPossible ? userSpeech(heard, replyRef.current) : heard;
+      };
+      const heard = clean(`${final} ${interim}`.trim());
+      if (heard && busy) {
+        interruptResponse();
+        bargingInRef.current = true;
+      }
+      interim = heard ? clean(interim.trim()) : '';
+      final = heard ? clean(final.trim()) : '';
+      if (final) bargingInRef.current = false;
+      // "Stop" only silences the assistant; it is not a question.
+      if (final && echoPossible && isStopCommand(final)) {
+        final = '';
+        setPartialTranscript('');
       }
 
       if (interim.trim()) {
         setPartialTranscript(interim);
-        setAssistantStatus('listening');
+        if (assistantStatusRef.current !== 'thinking') {
+          updateAssistantStatus('listening');
+        }
       }
 
       if (final.trim()) {
+        const spokenQuery = final.trim();
         setPartialTranscript('');
-        // Add user statement locally
+        generationIdRef.current += 1;
+        const nextGenId = generationIdRef.current;
+        isResponseStreamingRef.current = true;
+        replyRef.current = '';
+        dbg(`STT final → sending query gen=${nextGenId} "${spokenQuery.slice(0,40)}"`);
         setMessages((prev) => [
           ...prev,
-          { id: `user_${Date.now()}`, role: 'user', content: final },
+          { id: `user_${Date.now()}_${nextGenId}`, role: 'user', content: spokenQuery },
         ]);
-
-        // Increment generation ID on new query
-        generationIdRef.current += 1;
-        isResponseStreamingRef.current = true;
-
-        // Send query to WebSocket with generationId
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({
-            type: 'text-query',
-            text: final,
-            generationId: generationIdRef.current
-          }));
-          setAssistantStatus('thinking');
+          wsRef.current.send(JSON.stringify({ type: 'text-query', text: spokenQuery, generationId: nextGenId }));
+          updateAssistantStatus('thinking');
         }
       }
     };
 
     rec.onerror = (err: SpeechRecognitionErrorEventLike) => {
-      if (err.error === 'no-speech') return; // Ignore silent pauses
-      
-      console.error("Speech recognition error:", err.error, err);
+      dbg(`STT onerror: ${err.error}`);
+      if (err.error === 'no-speech') return; // normal silence — onend restarts
       setIsRecording(false);
-      
-      // Stop session and alert user if microphone is blocked or not available
       const fatalErrors = ['not-allowed', 'audio-capture', 'service-not-allowed'];
       if (fatalErrors.includes(err.error)) {
-        console.warn(`Speech recognition stopped due to fatal error: ${err.error}`);
-        rec.onend = null; // Prevent loop
+        rec.onend = null;
         disconnectSession();
-        
         if (err.error === 'not-allowed') {
-          alert("Microphone access was denied or is blocked. Please ensure microphone permissions are granted and that you are accessing the app over localhost or a secure HTTPS connection.");
+          alert("Microphone access was denied. Please grant microphone permission and try again.");
         } else if (err.error === 'audio-capture') {
           alert("No microphone found. Please connect a microphone and try again.");
         } else {
-          alert(`Speech recognition error: ${err.error}. Continuous listening disabled.`);
+          alert(`Speech recognition error: ${err.error}.`);
         }
       }
+      // Non-fatal (network, aborted): onend fires next and auto-restarts.
     };
 
     rec.onend = () => {
-      // Auto-restart if we are still connected to keep session alive
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        try {
-          rec.start();
-          return; // Skip setting isRecording to false to prevent UI flicker during silent restarts
-        } catch (e) {
-          // If already running, we keep isRecording = true, otherwise let it fall through
-          if (e instanceof Error && e.name === 'InvalidStateError') {
-            return;
-          }
-        }
-      }
+      dbg('STT onend');
+      recognitionRef.current = null;
       setIsRecording(false);
+      // A phrase that never became final must not stay on screen.
+      bargingInRef.current = false;
+      setPartialTranscript('');
+      // Browsers end recognition now and then; keep listening. A timer, unlike
+      // requestAnimationFrame, still runs when the tab is in the background.
+      setTimeout(() => {
+        if (!recognitionRef.current) startSpeechRecognitionRef.current();
+      }, 100);
     };
 
     recognitionRef.current = rec;
     try {
       rec.start();
+      dbg('STT started lang=' + rec.lang);
     } catch (e) {
-      console.error('Failed to start speech recognition:', e);
+      dbg('STT start() threw: ' + String(e));
+      recognitionRef.current = null;
       setIsRecording(false);
     }
-  }, [audioPlayer, disconnectSession]);
+  }, [audioPlayer, disconnectSession, interruptResponse, updateAssistantStatus]);
+
+  useEffect(() => {
+    startSpeechRecognitionRef.current = startSpeechRecognition;
+  }, [startSpeechRecognition]);
+
+  useEffect(() => {
+    playbackCompleteRef.current = () => {
+      playbackEndedAtRef.current = Date.now();
+      if (connectionStatusRef.current !== 'connected') return;
+      // A gap between sentences: more audio is coming.
+      if (isResponseStreamingRef.current) return;
+      updateAssistantStatus('listening');
+    };
+  }, [updateAssistantStatus]);
 
   // Toggle the voice assistant session connection
   const toggleVoiceSession = async () => {
@@ -437,13 +534,18 @@ export default function Home() {
   };
   
   const connectSession = async () => {
-    if (!sessionIdRef.current) {
-      sessionIdRef.current = `session_${Math.random().toString(36).substring(2, 11)}`;
+    if (wsRef.current) {
+      disconnectSession();
     }
+    // Rotate session ID when clearing the UI transcript so stale backend memory does not leak.
+    sessionIdRef.current = `session_${Math.random().toString(36).substring(2, 11)}`;
     
-    setConnectionStatus('connecting');
+    setConnectionError('');
+    void audioPlayer.unlockAudio();
+    updateConnectionStatus('connecting');
     setMessages([]);
     setPartialTranscript('');
+    setDetectedLanguage('');
     generationIdRef.current = 0;
     isResponseStreamingRef.current = false;
     
@@ -453,27 +555,35 @@ export default function Home() {
       wsRef.current = ws;
       
       ws.onopen = () => {
-        setConnectionStatus('connected');
-        setAssistantStatus('idle');
+        if (wsRef.current !== ws) return;
+        updateConnectionStatus('connected');
+        updateAssistantStatus('idle');
         // Start client voice transcription immediately
         startSpeechRecognition();
       };
       
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
         cleanupSessionState();
       };
       
       ws.onerror = (err) => {
+        if (wsRef.current !== ws) return;
         console.error('WebSocket Error:', err);
+        setConnectionError(`Unable to connect to WebSocket server at ${WS_BASE}. Ensure the backend is running.`);
+        wsRef.current = null;
         cleanupSessionState();
       };
       
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
         let data: {
           type?: string;
           generationId?: number;
           status?: string;
           language_name?: string;
+          language_code?: string;
           text?: string;
           audio?: string;
           message?: string;
@@ -497,14 +607,34 @@ export default function Home() {
             break;
             
           case 'language-detected':
-            // Show detected language in the UI
             setDetectedLanguage(data.language_name || '');
+            // Map backend ISO code back to a BCP-47 tag the browser STT understands.
+            if (data.language_code) {
+              const langMap: Record<string, string> = {
+                en: 'en-US', hi: 'hi-IN', gu: 'gu-IN', mr: 'mr-IN',
+                ta: 'ta-IN', te: 'te-IN', kn: 'kn-IN', ml: 'ml-IN',
+                bn: 'bn-IN', pa: 'pa-IN', fr: 'fr-FR', de: 'de-DE',
+                es: 'es-ES', it: 'it-IT', pt: 'pt-BR', ar: 'ar-SA',
+                zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU',
+                nl: 'nl-NL', tr: 'tr-TR', pl: 'pl-PL', sv: 'sv-SE',
+                da: 'da-DK', fi: 'fi-FI', no: 'nb-NO', cs: 'cs-CZ',
+                sk: 'sk-SK', ro: 'ro-RO', hu: 'hu-HU', uk: 'uk-UA',
+                vi: 'vi-VN', th: 'th-TH', id: 'id-ID', ms: 'ms-MY',
+              };
+              const bcp47 = langMap[data.language_code] ?? speechLangRef.current;
+              if (bcp47 !== speechLangRef.current) {
+                dbg(`language-detected: switching STT lang ${speechLangRef.current} → ${bcp47}`);
+                speechLangRef.current = bcp47;
+                setSpeechLang(bcp47);
+              }
+            }
             break;
             
           case 'llm-chunk':
             // AI is generating text
             if (!data.text) break;
-            setAssistantStatus('speaking');
+            replyRef.current += data.text;
+            updateAssistantStatus('speaking');
             setMessages((prev) => {
               const last = prev[prev.length - 1];
               if (last && last.role === 'assistant') {
@@ -515,40 +645,41 @@ export default function Home() {
               } else {
                 return [
                   ...prev,
-                  { id: `ai_${Date.now()}`, role: 'assistant', content: data.text || '' },
+                  { id: `ai_${Date.now()}_${data.generationId ?? generationIdRef.current}`, role: 'assistant', content: data.text || '' },
                 ];
               }
             });
             break;
             
           case 'audio-chunk':
-            // AI synthesized audio segment, decode and play
             if (data.audio) {
-              setAssistantStatus('speaking');
+              updateAssistantStatus('speaking');
               void audioPlayer.playChunk(data.audio);
             }
             break;
-            
+
           case 'response-complete':
-            // Generation finished; drop to idle once audio playback also completes
             isResponseStreamingRef.current = false;
-            if (!audioPlayer.isPlaying) {
-              setAssistantStatus('idle');
-            }
+            // If audio is still playing, the playback callback updates the status.
+            if (!audioPlayer.getIsPlaying()) updateAssistantStatus('listening');
             break;
-            
+
           case 'memory-cleared':
+            dbg('WS memory-cleared');
             isResponseStreamingRef.current = false;
+            audioPlayer.stopPlayback();
+            replyRef.current = '';
             setMessages([]);
+            setPartialTranscript('');
             setDetectedLanguage('');
-            setAssistantStatus('idle');
+            updateAssistantStatus('listening');
             break;
-            
+
           case 'error':
+            dbg(`WS error: ${data.message}`);
             isResponseStreamingRef.current = false;
-            if (!audioPlayer.isPlaying) {
-              setAssistantStatus('idle');
-            }
+            audioPlayer.stopPlayback();
+            updateAssistantStatus('listening');
             alert(`Server Error: ${data.message}`);
             break;
             
@@ -559,6 +690,7 @@ export default function Home() {
       
     } catch (err) {
       console.error('Failed to establish WebSocket connection:', err);
+      wsRef.current = null;
       cleanupSessionState();
     }
   };
@@ -566,38 +698,34 @@ export default function Home() {
   // Handle text question manual submission
   const handleTextSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!textInput.trim() || connectionStatus !== 'connected') return;
+    const query = textInput.trim();
+    if (!query || connectionStatus !== 'connected') return;
 
-    // Stop active audio locally if the AI is currently speaking.
-    if (audioPlayer.isPlaying || assistantStatusRef.current === 'speaking' || isResponseStreamingRef.current) {
-      isResponseStreamingRef.current = false;
-      audioPlayer.stopPlayback();
-      setAssistantStatus('idle');
-      // Notify backend — the new text-query below will cancel + replace anyway,
-      // but sending interrupt first ensures immediate stop on the server side.
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'interrupt' }));
-      }
+    void audioPlayer.unlockAudio();
+
+    // Cut off a reply that is still being generated or played.
+    if (audioPlayer.getIsPlaying() || assistantStatusRef.current === 'speaking' || isResponseStreamingRef.current) {
+      interruptResponse();
     }
+    generationIdRef.current += 1;
+    const nextGenId = generationIdRef.current;
+    isResponseStreamingRef.current = true;
 
+    replyRef.current = '';
     // Add user message to transcript.
     setMessages((prev) => [
       ...prev,
-      { id: `user_${Date.now()}`, role: 'user', content: textInput },
+      { id: `user_${Date.now()}_${nextGenId}`, role: 'user', content: query },
     ]);
-
-    // Increment generation ID exactly once for this new query.
-    generationIdRef.current += 1;
-    isResponseStreamingRef.current = true;
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({
         type: 'text-query',
-        text: textInput,
-        generationId: generationIdRef.current,
+        text: query,
+        generationId: nextGenId,
       }));
-      setAssistantStatus('thinking');
-      console.log(`[TextSubmit] Sent query gen=${generationIdRef.current}`);
+      updateAssistantStatus('thinking');
+      console.log(`[TextSubmit] Sent query gen=${nextGenId}`);
     }
 
     setTextInput('');
@@ -605,10 +733,14 @@ export default function Home() {
   
   // Clear chat logs and history
   const handleClearHistory = () => {
-    if (connectionStatus === 'connected' && wsRef.current) {
+    isResponseStreamingRef.current = false;
+    audioPlayer.stopPlayback();
+    generationIdRef.current += 1;
+    if (connectionStatus === 'connected' && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'clear-memory' }));
     } else {
       setMessages([]);
+      setDetectedLanguage('');
     }
   };
   
@@ -684,8 +816,12 @@ export default function Home() {
       const centerX = width / 2;
       const centerY = height / 2;
       
+      const currentAssistantStatus = assistantStatusRef.current;
+      const currentConnectionStatus = connectionStatusRef.current;
+      const currentlyRecording = isRecordingRef.current;
+
       // State A: AI is Speaking -> draw reactive fluid orb
-      if (assistantStatus === 'speaking') {
+      if (currentAssistantStatus === 'speaking') {
         const audioData = audioPlayer.getAnalyserData();
         let volume = 0;
         if (audioData && audioData.length > 0) {
@@ -724,7 +860,7 @@ export default function Home() {
         ctx.fill();
       }
       // State B: Listening -> Draw active white pulsing orb + expanding rings
-      else if (assistantStatus === 'listening' || isRecording) {
+      else if (currentAssistantStatus === 'listening' || (currentlyRecording && currentAssistantStatus !== 'thinking')) {
         const r = 35 + Math.sin(phase * 2.5) * 2;
         
         ctx.shadowBlur = 0;
@@ -752,7 +888,7 @@ export default function Home() {
         ctx.fill();
       }
       // State C: Thinking -> Loading/processing rotating circle loader
-      else if (assistantStatus === 'thinking') {
+      else if (currentAssistantStatus === 'thinking') {
         const r = 33 + Math.sin(phase * 1.5) * 1.2;
         
         const grad = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, r);
@@ -780,7 +916,7 @@ export default function Home() {
         ctx.stroke();
       }
       // State D: Connected but Idle -> calm, slow breathing gray orb + subtle background wave
-      else if (connectionStatus === 'connected') {
+      else if (currentConnectionStatus === 'connected') {
         const r = 32 + Math.sin(phase * 0.6) * 1.5;
         
         ctx.shadowBlur = 0;
@@ -840,7 +976,7 @@ export default function Home() {
       window.removeEventListener('resize', handleResize);
       if (animationRef.current) cancelAnimationFrame(animationRef.current);
     };
-  }, [assistantStatus, connectionStatus, audioPlayer, isRecording]);
+  }, [audioPlayer]);
 
   return (
     <main className="max-w-7xl mx-auto p-4 md:p-8 flex flex-col gap-6 min-h-screen">
@@ -856,8 +992,38 @@ export default function Home() {
           </p>
         </div>
         
-        {/* Connection Status indicator */}
-        <div className="flex items-center gap-4">
+        {/* Connection Status & Voice Controls */}
+        <div className="flex flex-wrap items-center gap-3">
+          <select
+            aria-label="Speech recognition language"
+            value={speechLang}
+            onChange={(e) => {
+              const nextLang = e.target.value;
+              setSpeechLang(nextLang);
+              speechLangRef.current = nextLang;
+              if (connectionStatus === 'connected' && recognitionRef.current) {
+                startSpeechRecognition();
+              }
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-neutral-900 border border-white/10 text-xs text-neutral-300 focus:outline-none focus:border-neutral-500"
+            title="Speech input language"
+          >
+            <option value="en-US">Voice: English (US)</option>
+            <option value="hi-IN">Voice: Hindi</option>
+            <option value="gu-IN">Voice: Gujarati</option>
+            <option value="mr-IN">Voice: Marathi</option>
+            <option value="ta-IN">Voice: Tamil</option>
+            <option value="te-IN">Voice: Telugu</option>
+            <option value="bn-IN">Voice: Bengali</option>
+            <option value="es-ES">Voice: Spanish</option>
+            <option value="fr-FR">Voice: French</option>
+            <option value="de-DE">Voice: German</option>
+            <option value="ja-JP">Voice: Japanese</option>
+            <option value="zh-CN">Voice: Chinese</option>
+            <option value="ar-SA">Voice: Arabic</option>
+          </select>
+
+
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-900 border border-white/5 text-xs font-semibold">
             <span className={`w-2 h-2 rounded-full ${
               connectionStatus === 'connected' ? 'bg-emerald-500 shadow-emerald-500/55 shadow-[0_0_10px_1px]' :
@@ -870,16 +1036,33 @@ export default function Home() {
           
           <button
             onClick={toggleVoiceSession}
-            className={`cursor-pointer px-5 py-2 rounded-lg text-sm font-semibold transition-all duration-200 shadow-md ${
+            disabled={connectionStatus === 'connecting'}
+            className={`cursor-pointer px-5 py-2 rounded-lg text-sm font-semibold transition-all duration-200 shadow-md disabled:opacity-60 ${
               connectionStatus === 'connected'
                 ? 'bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-800 shadow-neutral-950/20'
                 : 'bg-white text-black hover:bg-neutral-200 shadow-white/5'
             }`}
           >
-            {connectionStatus === 'connected' ? 'End Conversation' : 'Start Conversation'}
+            {connectionStatus === 'connected' ? 'End Conversation' : connectionStatus === 'connecting' ? 'Connecting...' : 'Start Conversation'}
           </button>
         </div>
       </header>
+
+      {connectionError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-rose-950/60 border border-rose-500/30 text-rose-200 text-xs"
+        >
+          <span>{connectionError}</span>
+          <button
+            type="button"
+            onClick={() => setConnectionError('')}
+            className="cursor-pointer text-rose-300 hover:text-white font-semibold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Main Grid: Sidebar (PDF Panel) + Chat Area */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start flex-grow">
@@ -947,6 +1130,9 @@ export default function Home() {
                       <span className="font-medium text-slate-200 truncate">{pdf.filename}</span>
                       <span className="text-xs text-slate-500">
                         {(pdf.size_bytes / 1024 / 1024).toFixed(2)} MB • {pdf.chunks_count} chunks
+                        {pdf.status === 'not_indexed' && (
+                          <span className="ml-1.5 text-amber-400 font-medium">• Not indexed</span>
+                        )}
                       </span>
                     </div>
                     <button
@@ -974,7 +1160,7 @@ export default function Home() {
             {/* Visualizer canvas */}
             <canvas ref={canvasRef} className="w-full h-[140px] block" />
             
-            {/* Dynamic Status bubble */}
+            {/* Dynamic Status bubble + interrupt button */}
             <div className="flex items-center gap-3">
               <span className={`w-3 h-3 rounded-full ${
                 assistantStatus === 'speaking' ? 'bg-white voice-speaking' :
@@ -1094,6 +1280,21 @@ export default function Home() {
         </section>
         
       </div>
+
+      {/* ── Debug overlay (development only) ─────────────────────────────────── */}
+      {process.env.NODE_ENV !== 'production' && (
+      <div className="fixed bottom-4 right-4 w-[420px] max-h-[280px] overflow-y-auto rounded-xl bg-black/90 border border-white/10 p-3 font-mono text-[10px] leading-4 text-green-400 z-50 shadow-2xl">
+        <div className="text-white/50 mb-1 font-bold tracking-widest text-[9px]">STT / TTS DEBUG LOG</div>
+        {debugLog.length === 0 && <div className="text-white/30">No events yet…</div>}
+        {debugLog.map((e, i) => (
+          <div key={i} className="border-b border-white/5 py-0.5">
+            <span className="text-white/40 mr-1">{e.t}</span>
+            <span>{e.msg}</span>
+          </div>
+        ))}
+      </div>
+      )}
+
     </main>
   );
 }

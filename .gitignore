@@ -23,6 +23,7 @@ backend/.env
 
 # ChromaDB and uploaded documents (runtime data, not source)
 backend/data/
+/data/
 
 # ── Node / Frontend ────────────────────────────────────────────────────────────
 frontend/node_modules/

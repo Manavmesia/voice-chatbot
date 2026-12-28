@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState, useEffect } from 'react';
+import { useRef, useCallback, useState, useEffect, useMemo } from 'react';
 
 type WindowWithWebkitAudio = Window & {
   webkitAudioContext?: typeof AudioContext;
@@ -15,13 +15,32 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
   const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const nextStartTimeRef = useRef<number>(0);
   const playbackEpochRef = useRef<number>(0);
+  const decodeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const isPlayingRef = useRef<boolean>(false);
+  // Chunks received but not yet scheduled (still decoding).
+  const pendingChunksRef = useRef<number>(0);
   const onPlaybackCompleteRef = useRef(onPlaybackComplete);
   useEffect(() => {
     onPlaybackCompleteRef.current = onPlaybackComplete;
   }, [onPlaybackComplete]);
   const [isPlaying, setIsPlaying] = useState(false);
 
-  const initContext = useCallback(() => {
+  const setPlayingState = useCallback((playing: boolean) => {
+    isPlayingRef.current = playing;
+    setIsPlaying(playing);
+  }, []);
+
+  const getIsPlaying = useCallback(() => isPlayingRef.current, []);
+
+  // Playback is over only when nothing is sounding AND nothing is still decoding.
+  const finishIfIdle = useCallback(() => {
+    if (!isPlayingRef.current || pendingChunksRef.current > 0 || activeSourcesRef.current.length > 0) return;
+    setPlayingState(false);
+    console.log('[AudioPlayer] Playback complete.');
+    onPlaybackCompleteRef.current?.();
+  }, [setPlayingState]);
+
+  const initContext = useCallback(async (): Promise<AudioContext> => {
     if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
       const AudioContextClass =
         window.AudioContext || (window as WindowWithWebkitAudio).webkitAudioContext;
@@ -37,60 +56,81 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
       console.log(`[AudioPlayer] Context created. Sample rate: ${ctx.sampleRate} Hz`);
     }
     if (audioContextRef.current.state === 'suspended') {
-      audioContextRef.current.resume().then(() => console.log('[AudioPlayer] Context resumed.'));
+      try {
+        await audioContextRef.current.resume();
+        console.log('[AudioPlayer] Context resumed.');
+      } catch (err) {
+        console.warn('[AudioPlayer] Failed to resume AudioContext:', err);
+      }
     }
+    return audioContextRef.current;
   }, []);
 
   const playChunk = useCallback(async (base64Data: string) => {
     if (!base64Data) return;
-    initContext();
-    const ctx = audioContextRef.current!;
-    const analyser = analyserRef.current!;
     const epoch = playbackEpochRef.current;
+    // Report "playing" from the moment audio arrives, not from when decoding ends.
+    pendingChunksRef.current += 1;
+    setPlayingState(true);
 
-    try {
-      const binary = window.atob(base64Data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-
-      let audioBuffer: AudioBuffer;
+    // Chain decoding and scheduling sequentially so chunks never play out of order.
+    decodeQueueRef.current = decodeQueueRef.current.then(async () => {
+      if (epoch !== playbackEpochRef.current) {
+        return;
+      }
       try {
-        audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
-      } catch (err) {
-        console.error(`[AudioPlayer] decodeAudioData failed (${bytes.length} bytes):`, err);
-        return;
-      }
-
-      // Discard chunk if stopPlayback() was called while decodeAudioData was awaiting.
-      if (epoch !== playbackEpochRef.current || ctx.state === 'closed') {
-        return;
-      }
-
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(analyser);
-
-      const now = ctx.currentTime;
-      const startTime = Math.max(now, nextStartTimeRef.current);
-      source.start(startTime);
-      nextStartTimeRef.current = startTime + audioBuffer.duration;
-
-      activeSourcesRef.current.push(source);
-      setIsPlaying(true);
-      console.log(`[AudioPlayer] Chunk scheduled: start=${startTime.toFixed(3)}s dur=${audioBuffer.duration.toFixed(3)}s`);
-
-      source.onended = () => {
-        activeSourcesRef.current = activeSourcesRef.current.filter(s => s !== source);
-        if (activeSourcesRef.current.length === 0) {
-          setIsPlaying(false);
-          onPlaybackCompleteRef.current?.();
-          console.log('[AudioPlayer] Playback complete.');
+        const ctx = await initContext();
+        const analyser = analyserRef.current;
+        if (!analyser || epoch !== playbackEpochRef.current || ctx.state === 'closed') {
+          return;
         }
-      };
-    } catch (err) {
-      console.error('[AudioPlayer] Unexpected error in playChunk:', err);
-    }
-  }, [initContext]);
+
+        const binary = window.atob(base64Data);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+        let audioBuffer: AudioBuffer;
+        try {
+          audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+        } catch (err) {
+          console.error(`[AudioPlayer] decodeAudioData failed (${bytes.length} bytes):`, err);
+          return;
+        }
+
+        // Discard chunk if stopPlayback() was called while decodeAudioData was awaiting.
+        if (epoch !== playbackEpochRef.current || audioContextRef.current !== ctx || ctx.state === ('closed' as AudioContextState)) {
+          return;
+        }
+
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(analyser);
+
+        const now = ctx.currentTime;
+        const startTime = Math.max(now, nextStartTimeRef.current);
+        source.start(startTime);
+        nextStartTimeRef.current = startTime + audioBuffer.duration;
+
+        activeSourcesRef.current.push(source);
+        console.log(`[AudioPlayer] Chunk scheduled: start=${startTime.toFixed(3)}s dur=${audioBuffer.duration.toFixed(3)}s`);
+
+        source.onended = () => {
+          activeSourcesRef.current = activeSourcesRef.current.filter(s => s !== source);
+          finishIfIdle();
+        };
+      } catch (err) {
+        console.error('[AudioPlayer] Unexpected error in playChunk:', err);
+      } finally {
+        // stopPlayback() already reset the count for older epochs.
+        if (epoch === playbackEpochRef.current) {
+          pendingChunksRef.current -= 1;
+          finishIfIdle();
+        }
+      }
+    });
+
+    await decodeQueueRef.current;
+  }, [initContext, setPlayingState, finishIfIdle]);
 
   const stopPlayback = useCallback(() => {
     playbackEpochRef.current += 1;
@@ -99,10 +139,11 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
       try { source.onended = null; source.stop(); } catch { /* already stopped */ }
     });
     activeSourcesRef.current = [];
+    pendingChunksRef.current = 0;
     nextStartTimeRef.current = 0;
-    setIsPlaying(false);
+    setPlayingState(false);
     if (count > 0) console.log(`[AudioPlayer] Stopped ${count} source(s).`);
-  }, []);
+  }, [setPlayingState]);
 
   const getAnalyserData = useCallback((): Uint8Array | null => {
     if (!analyserRef.current) return null;
@@ -111,5 +152,29 @@ export function useAudioPlayer(onPlaybackComplete?: () => void) {
     return data;
   }, []);
 
-  return { isPlaying, playChunk, stopPlayback, getAnalyserData };
+  useEffect(() => {
+    return () => {
+      playbackEpochRef.current += 1;
+      activeSourcesRef.current.forEach(source => {
+        try { source.onended = null; source.stop(); } catch { /* already stopped */ }
+      });
+      activeSourcesRef.current = [];
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {});
+      }
+    };
+  }, []);
+
+  const unlockAudio = useCallback(async (): Promise<void> => {
+    try {
+      await initContext();
+    } catch (err) {
+      console.warn('[AudioPlayer] Could not unlock AudioContext:', err);
+    }
+  }, [initContext]);
+
+  return useMemo(
+    () => ({ isPlaying, getIsPlaying, playChunk, stopPlayback, getAnalyserData, unlockAudio }),
+    [isPlaying, getIsPlaying, playChunk, stopPlayback, getAnalyserData, unlockAudio]
+  );
 }

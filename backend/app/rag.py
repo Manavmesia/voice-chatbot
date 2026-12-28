@@ -1,8 +1,10 @@
+import asyncio
 import os
+import threading
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Tuple
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 from app import config
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import Chroma
@@ -28,13 +30,13 @@ class RAGEngine:
             collection_name="pdf_chatbot_collection",
         )
         self.chat_llm = ChatGroq(
-            groq_api_key=config.GROQ_API_KEY,
+            groq_api_key=config.GROQ_API_KEY or "not-configured",
             model_name=config.GROQ_MODEL,
             temperature=0.0,
             streaming=True,
         )
         self.rewrite_llm = ChatGroq(
-            groq_api_key=config.GROQ_API_KEY,
+            groq_api_key=config.GROQ_API_KEY or "not-configured",
             model_name=config.GROQ_MODEL,
             temperature=0.0,
             streaming=False,
@@ -42,6 +44,7 @@ class RAGEngine:
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=800, chunk_overlap=150, length_function=len
         )
+        self._index_lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # PDF management
@@ -79,13 +82,14 @@ class RAGEngine:
             if not documents:
                 return {"status": "error", "message": "No text extracted from PDF."}
 
-            # Remove any stale vectors for this filename before re-inserting.
-            self._delete_vectors(filename)
-            self.db.add_texts(
-                texts=[d[0] for d in documents],
-                metadatas=[d[1] for d in documents],
-                ids=[f"{filename}_p{m['page']}_c{m['chunk']}" for _, m in documents],
-            )
+            with self._index_lock:
+                # Remove any stale vectors for this filename before re-inserting.
+                self._delete_vectors(filename)
+                self.db.add_texts(
+                    texts=[d[0] for d in documents],
+                    metadatas=[d[1] for d in documents],
+                    ids=[f"{filename}_p{m['page']}_c{m['chunk']}" for _, m in documents],
+                )
             return {"status": "success", "chunks_count": len(documents), "pages_count": pages_count}
         except Exception as e:
             return {"status": "error", "message": str(e)}
@@ -95,24 +99,25 @@ class RAGEngine:
         pdfs = []
         if not os.path.exists(config.DOCUMENTS_DIR):
             return pdfs
-        for filename in sorted(os.listdir(config.DOCUMENTS_DIR)):
-            if not filename.lower().endswith(".pdf"):
-                continue
-            path = os.path.join(config.DOCUMENTS_DIR, filename)
-            if not os.path.isfile(path):
-                continue
-            chunks_count = 0
-            try:
-                res = self.db._collection.get(where={"source": filename})
-                chunks_count = len(res["ids"]) if res and "ids" in res else 0
-            except Exception:
-                pass
-            pdfs.append({
-                "filename": filename,
-                "size_bytes": os.path.getsize(path),
-                "chunks_count": chunks_count,
-                "status": "indexed" if chunks_count > 0 else "not_indexed",
-            })
+        with self._index_lock:
+            for filename in sorted(os.listdir(config.DOCUMENTS_DIR)):
+                if not filename.lower().endswith(".pdf"):
+                    continue
+                path = os.path.join(config.DOCUMENTS_DIR, filename)
+                if not os.path.isfile(path):
+                    continue
+                chunks_count = 0
+                try:
+                    res = self.db._collection.get(where={"source": filename})
+                    chunks_count = len(res["ids"]) if res and "ids" in res else 0
+                except Exception:
+                    pass
+                pdfs.append({
+                    "filename": filename,
+                    "size_bytes": os.path.getsize(path),
+                    "chunks_count": chunks_count,
+                    "status": "indexed" if chunks_count > 0 else "not_indexed",
+                })
         return pdfs
 
     def delete_pdf(self, filename: str) -> bool:
@@ -121,45 +126,53 @@ class RAGEngine:
             return False
         file_path = Path(config.DOCUMENTS_DIR) / filename
         deleted = False
-        if file_path.exists():
+        with self._index_lock:
+            if file_path.exists():
+                try:
+                    os.remove(file_path)
+                    deleted = True
+                except Exception as e:
+                    print(f"[RAG] File remove error {filename}: {e}")
             try:
-                os.remove(file_path)
-                deleted = True
+                if self._delete_vectors(filename):
+                    return True
             except Exception as e:
-                print(f"[RAG] File remove error {filename}: {e}")
-        try:
-            if self._delete_vectors(filename):
-                return True
-        except Exception as e:
-            print(f"[RAG] Vector delete error {filename}: {e}")
+                print(f"[RAG] Vector delete error {filename}: {e}")
         return deleted
 
     def reindex_all(self) -> Dict[str, Any]:
         """Clear ChromaDB and re-index every PDF in the documents directory."""
-        try:
-            self.db.delete_collection()
-            self.db = Chroma(
-                persist_directory=str(config.CHROMA_DIR),
-                embedding_function=self.embeddings,
-                collection_name="pdf_chatbot_collection",
-            )
-        except Exception as e:
-            print(f"[RAG] Reset error: {e}")
+        with self._index_lock:
+            try:
+                self.db.delete_collection()
+                self.db = Chroma(
+                    persist_directory=str(config.CHROMA_DIR),
+                    embedding_function=self.embeddings,
+                    collection_name="pdf_chatbot_collection",
+                )
+            except Exception as e:
+                print(f"[RAG] Reset error: {e}")
 
-        ingested, errors = [], []
-        for filename in sorted(os.listdir(config.DOCUMENTS_DIR)):
-            if not filename.lower().endswith(".pdf"):
-                continue
-            full_path = os.path.join(config.DOCUMENTS_DIR, filename)
-            if not os.path.isfile(full_path):
-                continue
-            res = self.ingest_pdf(full_path, filename)
-            if res.get("status") == "success":
-                ingested.append(filename)
-            else:
-                errors.append(f"{filename}: {res.get('message')}")
+            ingested, errors = [], []
+            if not os.path.exists(config.DOCUMENTS_DIR):
+                return {"status": "success", "ingested": ingested, "errors": errors}
+            for filename in sorted(os.listdir(config.DOCUMENTS_DIR)):
+                if not filename.lower().endswith(".pdf"):
+                    continue
+                full_path = os.path.join(config.DOCUMENTS_DIR, filename)
+                if not os.path.isfile(full_path):
+                    continue
+                res = self.ingest_pdf(full_path, filename)
+                if res.get("status") == "success":
+                    ingested.append(filename)
+                else:
+                    errors.append(f"{filename}: {res.get('message')}")
 
         return {"status": "success" if not errors else "partial_success", "ingested": ingested, "errors": errors}
+
+    def _search_docs(self, english_query: str, k: int = 4) -> List[Any]:
+        with self._index_lock:
+            return self.db.similarity_search(english_query, k=k)
 
     # ------------------------------------------------------------------
     # Language detection
@@ -204,18 +217,21 @@ class RAGEngine:
     # Query rewriting for retrieval
     # ------------------------------------------------------------------
 
-    async def rewrite_query_for_retrieval(self, question: str, history: List[Dict[str, str]]) -> str:
+    async def rewrite_query_for_retrieval(
+        self, question: str, history: List[Dict[str, str]], summary: str = ""
+    ) -> str:
         """
         Produce a standalone English query for vector search.
         Resolves conversation coreferences and translates to English if needed.
         """
-        if not history:
+        if not history and not summary:
             prompt = (
                 "Translate and rephrase the following question into clear, natural English. "
                 "If already in English, return as-is. Return ONLY the English question.\n\n"
                 f"Question: {question}"
             )
         else:
+            summary_block = f"Summary of earlier turns:\n{summary}\n\n" if summary else ""
             history_text = "\n".join(
                 f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
                 for m in history[-6:]
@@ -225,6 +241,7 @@ class RAGEngine:
                 "1. Resolve references to earlier turns (e.g. 'it', 'that').\n"
                 "2. Translate to clear English if not already.\n"
                 "Return ONLY the final standalone English question.\n\n"
+                f"{summary_block}"
                 f"History:\n{history_text}\n\nFollow-up: {question}"
             )
         try:
@@ -241,7 +258,7 @@ class RAGEngine:
     # ------------------------------------------------------------------
 
     async def stream_query(
-        self, question: str, history: List[Dict[str, str]]
+        self, question: str, history: List[Dict[str, str]], summary: str = ""
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Full RAG pipeline. Yields:
@@ -263,11 +280,11 @@ class RAGEngine:
         lang_name, lang_code = await self.detect_language(question)
         yield {"type": "language", "language_name": lang_name, "language_code": lang_code}
 
-        english_query = await self.rewrite_query_for_retrieval(question, history)
+        english_query = await self.rewrite_query_for_retrieval(question, history, summary=summary)
 
         docs = []
         try:
-            docs = self.db.similarity_search(english_query, k=4)
+            docs = await asyncio.to_thread(self._search_docs, english_query, 4)
         except Exception as e:
             print(f"[RAG] Similarity search error: {e}")
 
@@ -279,6 +296,7 @@ class RAGEngine:
             if docs
             else "(No document context available — no PDFs are currently indexed or no relevant passages matched.)\n"
         )
+        summary_section = f"Conversation Summary:\n{summary}\n\n" if summary else ""
 
         lang_rule = (
             f"LANGUAGE RULE — NON-NEGOTIABLE:\n"
@@ -298,6 +316,7 @@ class RAGEngine:
             "5. For technical topics: definition → example → code block (if applicable) → bullet points.\n"
             "6. Use **bold** for key terms, `backticks` for code/keywords.\n"
             "7. Be concise.\n\n"
+            f"{summary_section}"
             f"Document Context:\n{context_str}\n"
             f"--- REMINDER: Respond in {lang_name} only. ---"
         )

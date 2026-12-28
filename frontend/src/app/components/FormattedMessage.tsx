@@ -11,7 +11,7 @@ interface FormattedMessageProps {
 function renderInline(text: string): React.ReactNode {
   const parts: React.ReactNode[] = [];
   // Pattern: `code`, **bold**, *italic*
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  const pattern = /(```[^`]+```|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -28,7 +28,7 @@ function renderInline(text: string): React.ReactNode {
           key={`c-${idx++}`}
           className="px-1.5 py-0.5 rounded text-[0.82em] font-mono bg-neutral-800 text-emerald-300 border border-neutral-700"
         >
-          {token.slice(1, -1)}
+          {token.replace(/^`+|`+$/g, '')}
         </code>
       );
     } else if (token.startsWith('**') && token.endsWith('**')) {
@@ -72,7 +72,7 @@ function parseBlocks(raw: string): Block[] {
     const line = lines[i];
 
     // ── Fenced code block ────────────────────────────────────────────────────
-    const fenceMatch = line.match(/^```([^\s`]*)\s*$/);
+    const fenceMatch = line.match(/^```\s*([^\s`]*)[^`]*$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || 'text';
       const codeLines: string[] = [];
@@ -130,7 +130,7 @@ function parseBlocks(raw: string): Block[] {
     }
 
     // ── Paragraph: collect consecutive non-special lines ────────────────────
-    const paragraphLines: string[] = [];
+    const paragraphLines: string[] = [lines[i++]];
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
@@ -143,9 +143,7 @@ function parseBlocks(raw: string): Block[] {
       paragraphLines.push(lines[i]);
       i++;
     }
-    if (paragraphLines.length > 0) {
-      blocks.push({ type: 'paragraph', content: paragraphLines.join('\n') });
-    }
+    blocks.push({ type: 'paragraph', content: paragraphLines.join('\n') });
   }
 
   return blocks;

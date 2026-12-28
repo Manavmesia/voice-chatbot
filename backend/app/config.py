@@ -22,6 +22,12 @@ TTS_VOICE = os.getenv("TTS_VOICE", "en-US-EmmaMultilingualNeural")
 TTS_RATE = os.getenv("TTS_RATE", "-10%")
 
 # ── Server ─────────────────────────────────────────────────────────────────────
+HOST = os.getenv("HOST", "0.0.0.0")
+try:
+    PORT: int = int(os.getenv("PORT", "8000"))
+except ValueError:
+    PORT = 8000
+
 # Comma-separated list of allowed CORS origins.
 # Example: ALLOWED_ORIGINS=https://app.yourdomain.com,https://yourdomain.com
 # Defaults to localhost only for local development.
@@ -32,7 +38,10 @@ ALLOWED_ORIGINS: list[str] = [
 ]
 
 # Maximum PDF upload size in megabytes.
-MAX_UPLOAD_MB: int = int(os.getenv("MAX_UPLOAD_MB", "50"))
+try:
+    MAX_UPLOAD_MB: int = max(1, int(os.getenv("MAX_UPLOAD_MB", "50")))
+except ValueError:
+    MAX_UPLOAD_MB = 50
 
 
 def validate_config() -> list[str]:
