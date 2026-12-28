@@ -10,7 +10,7 @@ Real-time, full-duplex Speech-to-Speech AI Voice Assistant grounded strictly in 
 |---|---|
 | Frontend | Next.js 16, React 19, Tailwind CSS v4 |
 | Backend | FastAPI, Python 3.11 |
-| LLM | Groq (Llama 3.3 70B) |
+| LLM | Groq (`qwen/qwen3.8-27b` by default) |
 | Embeddings | HuggingFace `all-MiniLM-L6-v2` (local) |
 | Vector DB | ChromaDB (local) |
 | TTS | Microsoft Edge TTS (free, via `edge-tts`) |
